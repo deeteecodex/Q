@@ -38,6 +38,10 @@ RISKY_NEIGHBOR_RE = re.compile(
     r"\b(send|reply|comment|compose|tweet|message|chat|submit|post|publish|pay|buy|delete|remove|transfer)\b",
     re.IGNORECASE,
 )
+COMMENT_CHAT_FIELD_RE = re.compile(
+    r"\b(comment|reply|message|chat|email|subject|compose|post|tweet|status|caption|bio|note|feedback|review)\b",
+    re.IGNORECASE,
+)
 
 SCHEMA = {
     "type": "function",
@@ -61,22 +65,22 @@ SCHEMA = {
 }
 
 
-def _is_unnamed_search_box(eyes, eid: int, ctype: str, hint: str) -> bool:
-    """True when an unnamed Edit/ComboBox is clearly a search bar (UIA search metadata or adjacent Search button)."""
+def _is_search_box(eyes, eid: int, ctype: str, name: str, hint: str) -> bool:
+    """True when an Edit/ComboBox is clearly a search bar (UIA search metadata or adjacent Search button).
+    Works for both unnamed bars (YouTube) and conversational placeholders (Spotify's 'What do you want to play?')."""
     if ctype not in ("ComboBox", "Edit"):
+        return False
+    if COMMENT_CHAT_FIELD_RE.search(name):
         return False
     if hint and SAFE_ENTER_RE.search(hint):
         return True
-    neighbors = eyes.neighbor_labels(eid) if hasattr(eyes, "neighbor_labels") else []
-    has_search_btn = False
-    for ntype, nname in neighbors:
-        if ntype != "Button" or not nname:
-            continue
-        if RISKY_NEIGHBOR_RE.search(nname) or click_element.DANGEROUS_RE.search(nname):
+    deltas = (-1, 1, 2) if not name.strip() else (-1, 1)
+    check_risky = eyes.neighbor_labels(eid, (-1, 1, 2)) if hasattr(eyes, "neighbor_labels") else []
+    for ntype, nname in check_risky:
+        if ntype == "Button" and nname and (RISKY_NEIGHBOR_RE.search(nname) or click_element.DANGEROUS_RE.search(nname)):
             return False
-        if SEARCH_BUTTON_RE.search(nname):
-            has_search_btn = True
-    return has_search_btn
+    neighbors = eyes.neighbor_labels(eid, deltas) if hasattr(eyes, "neighbor_labels") else []
+    return any(ntype == "Button" and nname and SEARCH_BUTTON_RE.search(nname) for ntype, nname in neighbors)
 
 
 def is_risky_target(element_id, press_enter: bool = False, user_text: str = "") -> bool:
@@ -103,7 +107,7 @@ def is_risky_target(element_id, press_enter: bool = False, user_text: str = "") 
     if press_enter:
         if SAFE_ENTER_RE.search(name):
             return False
-        if not name.strip() and _is_unnamed_search_box(eyes, eid, ctype, hint):
+        if _is_search_box(eyes, eid, ctype, name, hint):
             return False
         return True
     return False

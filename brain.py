@@ -40,7 +40,8 @@ MODEL = FAST_MODEL                     # backwards-compatible alias read by isla
 EFFORT = FAST_EFFORT                   # backwards-compatible alias read by island/main
 TIMEOUT_S = 30.0                   # give up on a request after this long
 MAX_HISTORY_MESSAGES = 20          # remembers the last 10 exchanges (20 messages)
-MAX_TOOL_ROUNDS = 8                # multi-step agent loop headroom before Q must reply in words
+MAX_TOOL_ROUNDS = 12               # normal tool loop headroom before Q must reply in words
+MAX_HANDS_TOOL_ROUNDS = 20         # extra headroom in Eyes & Hands mode for slow pages & multi-step UI tasks
 WARM_AFTER_IDLE_S = 120    # pre-warm the connection when I summon Q, if the brain has been idle this many seconds
 FOLD_BATCH = 4             # this many messages over the limit and the oldest get folded into the summary
 IMAGE_TTL_S = 90           # a circled crop waits this long for my next question, then it is dropped
@@ -97,7 +98,7 @@ def display_model_label() -> str:
 _MULTI_STEP_RE = re.compile(
     r"\b(and then|after that|then\s+\w+|also\s+\w+|if\s+(?:it|that|there)\s+(?:is|already|exists)|"
     r"already|duplicate|compare|plan|organize|reschedule|move\s+my|edit\s+my|update\s+my|"
-    r"open\s+.+\s+and\s+)\b",
+    r"(?:open|click|go\s+to|switch\s+to|find|search|select|right[- ]click)\s+.+\s+and\s+)\b",
     re.IGNORECASE,
 )
 
@@ -189,6 +190,10 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
             "use read_window then context_action(element_id, action) — it right-clicks and picks the live menu item in one step. "
             "NEVER left-click a file with click_element when I asked to delete, copy, or rename it. "
             "Use read_window then type_text to type into any input box or editor, and scroll_window to scroll. "
+            "When read_window already shows a search input box (like 'Search', 'What do you want to play?', or an "
+            "unnamed ComboBox next to a Search button), call type_text directly instead of clicking the Search "
+            "icon first. Do not call look_screen just because a page is still loading — read_window waits briefly "
+            "for browser content to appear. "
             "Ordinary navigation clicks run without asking; dangerous actions (delete, del, buy, pay, send, submit, logout) "
             "are still gated automatically in code. "
             "For plain questions or news (like 'who won the game today?'), answer normally or use web_search — "
@@ -467,8 +472,10 @@ class BrainWorker(QObject):
 
         prev_model = None
         escalate_next = False
+        read_streak = 0
+        max_rounds = MAX_HANDS_TOOL_ROUNDS if self.hands_mode else MAX_TOOL_ROUNDS
         try:
-            for round_no in range(MAX_TOOL_ROUNDS + 1):
+            for round_no in range(max_rounds + 1):
                 route_model, route_effort = pick_route(
                     user_text, round_no, has_image=(image is not None), escalate=escalate_next
                 )
@@ -482,7 +489,7 @@ class BrainWorker(QObject):
                     instructions=instructions,
                     input_items=input_items,
                     tools_schemas=tools.schemas_for(include_hosted=backend.supports_web_search),
-                    tool_choice="auto" if round_no < MAX_TOOL_ROUNDS else "none",
+                    tool_choice="auto" if round_no < max_rounds else "none",
                     model=route_model,
                     effort=route_effort,
                     on_delta=_on_delta,
@@ -527,6 +534,14 @@ class BrainWorker(QObject):
                     input_items.append(backend.format_tool_output(call.id, result))
                     if result.startswith(("Failed", "Not installed", "Not found", "Error", "Refused")):
                         escalate_next = True   # escalate to smart tier only when a tool actually stumbled
+                    if call.name == "read_window":
+                        read_streak += 1
+                        if read_streak >= 2:
+                            escalate_next = True   # repeated scans mean the fast tier is waiting/stuck
+                    elif call.name == "look_screen":
+                        escalate_next = True
+                    else:
+                        read_streak = 0
                 if gen != self._gen:
                     break                  # cancelled while a tool was waiting (for example for my confirmation)
                 if all(tools.is_terminal(call.name) for call in calls):
