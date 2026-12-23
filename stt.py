@@ -30,13 +30,13 @@ from audio_in import SAMPLE_RATE
 import stt_filter
 
 # ---- Tunables: play with these ------------------------------------------
-WHISPER_MODEL = "distil-large-v3"  # English-only: faster and more accurate for English than the multilingual one
-DEVICE = "cuda"             # "cuda" once the GPU setup is done
-COMPUTE_TYPE = "int8_float16"      # int8 on CPU; "float16" or "int8_float16" on GPU
-LANGUAGE = "en"            # English only (skips language detection, which saves time)
+WHISPER_MODEL = os.getenv("STT_MODEL", "distil-large-v3").strip() or "distil-large-v3"  # English-only: fast & accurate
+DEVICE = (os.getenv("STT_DEVICE") or "cuda").strip().lower()             # "cuda" on NVIDIA GPUs, auto-falls back to "cpu"
+COMPUTE_TYPE = (os.getenv("STT_COMPUTE_TYPE") or ("int8" if DEVICE == "cpu" else "int8_float16")).strip()
+LANGUAGE = (os.getenv("STT_LANGUAGE") or "en").strip() or "en"
 _EXTRA_VOCAB = [v.strip() for v in os.getenv("STT_VOCAB", "").split(",") if v.strip()]
 _USER_NAME = os.getenv("USER_NAME", "").strip()
-VOCAB = ["Q", "brave", "Brave", "browser"] + ([_USER_NAME] if _USER_NAME else []) + _EXTRA_VOCAB  # names/terms Whisper should spell right; set USER_NAME / STT_VOCAB in .env
+VOCAB = ["Q", "browser"] + ([_USER_NAME] if _USER_NAME else []) + _EXTRA_VOCAB  # names/terms Whisper should spell right; set USER_NAME / STT_VOCAB in .env
 INITIAL_PROMPT = ", ".join(VOCAB) + "."            # fed to Whisper as 'previous text' to bias its spelling
 DROPPED_LOG = Path(__file__).parent / "data" / "stt_dropped.log"   # what the hallucination filter threw away, with numbers
 # --------------------------------------------------------------------------
@@ -79,9 +79,17 @@ class SttWorker(QObject):
         t0 = time.perf_counter()
         try:
             model = WhisperModel(WHISPER_MODEL, device=DEVICE, compute_type=COMPUTE_TYPE)
-        except Exception as exc:           # e.g. no internet on first run, bad device name
-            print(f"[stt] could not load the model: {exc!r}")
-            return
+        except Exception as exc:           # no CUDA / missing cuDNN -> automatic CPU fallback
+            if DEVICE != "cpu":
+                print(f"[stt] CUDA load failed ({exc!r}); falling back to CPU (int8)...")
+                try:
+                    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+                except Exception as cpu_exc:
+                    print(f"[stt] could not load the model on CPU either: {cpu_exc!r}")
+                    return
+            else:
+                print(f"[stt] could not load the model: {exc!r}")
+                return
         # Warm-up: the first real transcription is slower, so run a dummy one now.
         list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language=LANGUAGE)[0])
         print(f"[stt] model ready in {time.perf_counter() - t0:.1f}s")

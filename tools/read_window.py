@@ -54,7 +54,7 @@ def run() -> str:
     if not elements:
         return f"I read the window '{eyes.title}' but found nothing clickable in it."
     hint = ""
-    if len(elements) < 5 and "brave" in eyes.title.lower():
-        hint = ("\nNote: very little showed up. Brave hides its page from me unless it was started with accessibility "
-                "on; I may need Brave restarted that way.")
+    if len(elements) < 5 and any(b in eyes.title.lower() for b in ("brave", "chrome", "edge")):
+        hint = ("\nNote: very little showed up. Chromium browsers hide web pages from me unless accessibility "
+                "is enabled; I may need the browser restarted with it on.")
     return NOTE_HEAD.format(title=eyes.title, n=len(elements)) + NOTE + eyes.to_json(elements) + hint

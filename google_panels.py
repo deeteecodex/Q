@@ -196,21 +196,15 @@ def parse_task_sort_time(task: dict) -> tuple[bool, datetime.time, str]:
 
 
 def open_in_brave_app(url: str) -> None:
-    """Open a Google web app in its own clean Brave --app window (falls back to default browser)."""
-    candidates = [
-        shutil.which("brave.exe"),
-        shutil.which("brave"),
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-        r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-    ]
-    for exe in candidates:
-        if exe and Path(exe).exists():
-            try:
-                subprocess.Popen([exe, f"--app={url}"])
-                return
-            except Exception:
-                pass
+    """Open a Google web app in a clean Chromium --app window (Brave/Chrome/Edge, falls back to default browser)."""
+    try:
+        from tools.open_url import find_browser
+        _name, exe = find_browser()
+        if exe:
+            subprocess.Popen([exe, f"--app={url}"])
+            return
+    except Exception:
+        pass
     try:
         webbrowser.open(url)
     except Exception:

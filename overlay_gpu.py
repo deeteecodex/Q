@@ -27,15 +27,18 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env")
 
 # ---- Tunables ---------------------------------------------------------------
 USE_GPU_AURORA = True
-GPU_ADAPTER_INDEX = 1          # 1 = the AMD iGPU on my machine; 0 = the NVIDIA card; None = let Qt choose
+GPU_ADAPTER_INDEX = None       # None = let Qt pick safely; set Q_AURORA_ADAPTER / GPU_ADAPTER_INDEX in .env (e.g. 1 for iGPU)
 PREWARM_TIMEOUT_S = 3.0        # how long to wait for the first rendered frame before giving up on the GPU
 # -----------------------------------------------------------------------------
 
 # Must be decided BEFORE Qt creates its first graphics device.
-_adapter = os.environ.get("Q_AURORA_ADAPTER")
+_adapter = (os.environ.get("Q_AURORA_ADAPTER") or os.environ.get("GPU_ADAPTER_INDEX") or "").strip()
 if _adapter:
     os.environ["QT_D3D_ADAPTER_INDEX"] = _adapter
 elif GPU_ADAPTER_INDEX is not None:

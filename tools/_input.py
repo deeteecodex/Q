@@ -158,13 +158,26 @@ def _window_class(hwnd) -> str:
     return buf.value
 
 
-def _is_brave_hwnd(hwnd) -> bool:
+_BROWSER_SUFFIXES = (
+    (" - brave", "brave", "Brave"),
+    (" - google chrome", "google chrome", "Chrome"),
+    (" - microsoft\u200b edge", "microsoft edge", "Edge"),
+    (" - microsoft edge", "microsoft edge", "Edge"),
+)
+
+
+def _browser_name_for_hwnd(hwnd) -> str | None:
     if not hwnd or not _user32.IsWindowVisible(hwnd):
-        return False
+        return None
     title = _window_title(hwnd).lower()
-    if not (title.endswith(" - brave") or title == "brave"):
-        return False
-    return _window_class(hwnd) == "Chrome_WidgetWin_1"
+    for suffix, exact, label in _BROWSER_SUFFIXES:
+        if title.endswith(suffix) or title == exact:
+            return label if _window_class(hwnd) == "Chrome_WidgetWin_1" else None
+    return None
+
+
+def _is_brave_hwnd(hwnd) -> bool:
+    return _browser_name_for_hwnd(hwnd) is not None
 
 
 def foreground_title() -> str:
@@ -222,13 +235,17 @@ def focus_window(hwnd, timeout_s: float = 1.5) -> bool:
 
 
 def window_status_line() -> str:
-    """One short line for the system prompt: focused window title + whether Brave is open."""
+    """One short line for the system prompt: focused window title + whether a Chromium browser is open."""
     title = foreground_title().replace("'", "")[:60]
-    if is_brave_front():
-        state = "Brave is open and in front"
-    elif find_brave_window() is not None:
-        state = "Brave is open in the background"
+    fg_name = _browser_name_for_hwnd(_user32.GetForegroundWindow())
+    if fg_name:
+        state = f"{fg_name} is open and in front"
     else:
-        state = "Brave is not open"
+        bg_hwnd = find_brave_window()
+        bg_name = _browser_name_for_hwnd(bg_hwnd) if bg_hwnd is not None else None
+        if bg_name:
+            state = f"{bg_name} is open in the background"
+        else:
+            state = "Browser is not open"
     label = f"'{title}'" if title else "none"
     return f"Focused window: {label} ({state})."

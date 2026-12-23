@@ -18,7 +18,7 @@ from urllib.parse import quote_plus
 from . import _input, click_element, open_url, read_window
 
 PERMISSION = "risky"
-ABILITY = "open a new tab in Brave (opening or focusing Brave if needed) and search YouTube, Google or Wikipedia, only after I say yes out loud"
+ABILITY = "open a new tab in my browser (opening or focusing it if needed) and search Google, YouTube or Wikipedia, only after I say yes out loud"
 SILENT = True                            # no spoken question and no spoken report: the island asks, sounds answer
 TERMINAL = False                         # keep the loop open so Q can interact with results if asked
 
@@ -33,17 +33,17 @@ MAX_QUERY = 120
 SCHEMA = {
     "type": "function",
     "name": "new_tab_search",
-    "description": "Search YouTube, Google or Wikipedia in a NEW TAB in Brave, with the cursor doing it visibly. Works whether "
-                   "Brave is already in front, open in the background, or closed (opens or focuses Brave automatically after I "
-                   "say yes). Do NOT call read_window first: this tool does everything itself. Use open_url instead when the "
-                   "site is another one, or when I ask to just open a URL directly / quickly without the cursor or confirmation. "
+    "description": "Search Google, YouTube or Wikipedia in a NEW TAB in my browser, with the cursor doing it visibly. Works whether "
+                   "the browser is already in front, open in the background, or closed (opens or focuses it automatically after I "
+                   "say yes). Do NOT call read_window first: this tool does everything itself. Use open_url instead when opening "
+                   "a specific site/service directly (like Spotify, Myntra, Netflix) rather than searching. "
                    "I am asked once before it runs, so do not announce it. If it is refused or cancelled, say so and do not try "
                    "again unless I ask.",
     "parameters": {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "What to search for, exactly as I said it."},
-            "site": {"type": "string", "description": "youtube, google or wikipedia. Use youtube when I did not name a site."},
+            "site": {"type": "string", "description": "google, youtube or wikipedia. ALWAYS use google when I did not name a site — ONLY use youtube when I explicitly say YouTube, video, song, or watch."},
         },
         "required": ["query", "site"],
         "additionalProperties": False,
@@ -62,15 +62,16 @@ def _site(site: str) -> str | None:
     return key if key in SITES else None
 
 
-def describe(query: str, site: str = "youtube") -> str:
+def describe(query: str, site: str = "google") -> str:
     key = _site(site)
     label = SITES[key][0] if key else str(site)[:20]
     q = " ".join(str(query).split())[:50]
+    bname, _ = open_url.find_browser()
     if _input.is_brave_front():
         return f"open a new tab and search {label} for '{q}'"
     if _input.find_brave_window() is not None:
-        return f"switch to Brave, open a new tab and search {label} for '{q}'"
-    return f"open Brave and search {label} for '{q}'"
+        return f"switch to {bname}, open a new tab and search {label} for '{q}'"
+    return f"open {bname} and search {label} for '{q}'"
 
 
 def _find(elements: list, ctype: str, matches) -> int | None:
@@ -129,7 +130,7 @@ def _ensure_brave() -> tuple[bool, str | None]:
     return False, "Failed: Brave launched, but its window did not appear in time."
 
 
-def run(query: str, site: str = "youtube") -> str:
+def run(query: str, site: str = "google") -> str:
     if not read_window.listening():
         return "Refused: I am paused, so I did nothing."
     key = _site(site)
@@ -190,4 +191,4 @@ def run(query: str, site: str = "youtube") -> str:
         return str(stop)
     except Exception as exc:                                    # never raise into the brain: say it
         return f"Failed: the search stopped ({exc})."
-    return f"Searched {label} for '{q}' in a new tab." if need_new_tab else f"Opened Brave and searched {label} for '{q}'."
+    return f"Searched {label} for '{q}' in a new tab." if need_new_tab else f"Opened {open_url.find_browser()[0]} and searched {label} for '{q}'."
