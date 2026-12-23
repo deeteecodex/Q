@@ -68,6 +68,7 @@ def _ease_out(x: float) -> float:
 
 class GhostCursor(QWidget):
     _flight = Signal(float, float, object)       # brain thread -> main thread: (x, y in real pixels, _Request)
+    _swipe = Signal(float, float, float, float, float)  # non-blocking fast glide: (x0, y0, x1, y1, dur_s)
 
     def __init__(self) -> None:
         super().__init__()
@@ -78,7 +79,7 @@ class GhostCursor(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.anchor = None                       # main.py sets island.cursor_anchor: () -> QPointF where the cursor is born
         self._accent = QColor(*theme.color("accent"))
-        self._phase = None                       # None, "fly", "land" or "out"
+        self._phase = None                       # None, "fly", "land", "glide", or "out"
         self._req: _Request | None = None
         self._chained = False                    # True while a flight continues from where the cursor already is
         self._p0 = self._pc = self._p1 = QPointF()
@@ -93,6 +94,7 @@ class GhostCursor(QWidget):
         self._timer.setInterval(FRAME_MS)
         self._timer.timeout.connect(self._tick)
         self._flight.connect(self._start)
+        self._swipe.connect(self._start_swipe)
 
     # ---- called from the brain thread ----------------------------------------------------------
     def fly_blocking(self, x: float, y: float, start=None) -> bool:
@@ -107,10 +109,49 @@ class GhostCursor(QWidget):
             return False
         return req.landed
 
+    def swipe_async(self, x0: float, y0: float, x1: float, y1: float, dur_s: float = 0.085) -> None:
+        """Non-blocking lightning-fast ghost cursor glide between two real-pixel points (e.g. game visual feedback)."""
+        if not ENABLED:
+            return
+        self._swipe.emit(float(x0), float(y0), float(x1), float(y1), float(max(0.03, min(0.4, dur_s))))
+
     # ---- main thread ---------------------------------------------------------------------------
     def cancel(self) -> None:
         """Dismissed or paused: end any flight now, without a landing (the click is then not pressed)."""
         self._finish(landed=False)
+
+    def _start_swipe(self, x0: float, y0: float, x1: float, y1: float, dur_s: float) -> None:
+        # Never interrupt a blocking click flight that is still awaiting landing
+        if self._req is not None and not self._req.event.is_set():
+            return
+        screen = QGuiApplication.primaryScreen()
+        dpr = screen.devicePixelRatio() or 1.0
+        g = screen.geometry()
+        p0 = QPointF(g.x() + x0 / dpr, g.y() + y0 / dpr)
+        p1 = QPointF(g.x() + x1 / dpr, g.y() + y1 / dpr)
+        if not (g.left() <= p1.x() <= g.right() and g.top() <= p1.y() <= g.bottom()):
+            return
+        self._chained = True
+        self._p0 = p0
+        self._p1 = p1
+        self._pc = QPointF((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5)
+        self._dur = dur_s
+        pad = MARGIN + int(GLOW_R * CURSOR_SCALE)
+        xs = (p0.x(), p1.x())
+        ys = (p0.y(), p1.y())
+        self.setGeometry(QRect(int(min(xs)) - pad, int(min(ys)) - pad,
+                               int(max(xs) - min(xs)) + 2 * pad, int(max(ys) - min(ys)) + 2 * pad))
+        self._trail.clear()
+        self._pos = QPointF(p0)
+        self._trail.append(QPointF(p0))
+        self._alpha = 1.0
+        self._scale = CURSOR_SCALE
+        self._phase = "glide"
+        self._t0 = time.perf_counter()
+        self.show()
+        self.raise_()
+        if not self._timer.isActive():
+            self._timer.start()
 
     def _start(self, x: float, y: float, req: _Request) -> None:
         self._finish(landed=False)               # a flight still running is abandoned
@@ -188,6 +229,19 @@ class GhostCursor(QWidget):
             if self._trail:
                 self._trail.popleft()
             if tl >= LAND_S:
+                self._phase = "out"
+                self._t_out = now
+        elif self._phase == "glide":
+            u = min((now - self._t0) / max(self._dur, 0.01), 1.0)
+            s = _ease_out(u)
+            self._pos = QPointF(
+                self._p0.x() + (self._p1.x() - self._p0.x()) * s,
+                self._p0.y() + (self._p1.y() - self._p0.y()) * s,
+            )
+            self._alpha = 1.0
+            self._scale = CURSOR_SCALE
+            self._trail.append(QPointF(self._pos))
+            if u >= 1.0:
                 self._phase = "out"
                 self._t_out = now
         elif self._phase == "out":

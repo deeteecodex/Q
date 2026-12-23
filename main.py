@@ -58,7 +58,7 @@ from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
 import openai_costs
 import tools
-from tools import click_element, look_screen, read_window
+from tools import click_element, look_screen, play_2048, read_window
 from tts import TtsWorker
 from turns import TurnManager
 from vad import VadWorker
@@ -146,6 +146,7 @@ def main() -> None:
     dock.season_changed.connect(lip.set_season_override)
     click_element.fly = ghost.fly_blocking # blocks the brain thread until the cursor lands, then the real press fires
     click_element.sound = sfx.play         # the click sound plays at the landing
+    play_2048.swipe_visual = ghost.swipe_async  # non-blocking fast ghost-cursor glide during local 2048 play
     mic = MicListener(MIC_DEVICE, blocks)
     vad = VadWorker(blocks)
     stt = SttWorker()
