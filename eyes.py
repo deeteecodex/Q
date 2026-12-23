@@ -142,6 +142,46 @@ class Eyes:
         item = self._items.get(element_id)
         return (item[1], item[2]) if item else None
 
+    def is_password(self, element_id: int) -> bool:
+        """True if the scanned element reports UIA IsPassword=True."""
+        item = self._items.get(element_id)
+        if not item:
+            return False
+        raw = getattr(item[0], "element", None)
+        if raw is None:
+            return False
+        try:
+            return bool(raw.CurrentIsPassword)
+        except Exception:
+            return False
+
+    def element_hint(self, element_id: int) -> str:
+        """Extra UIA accessibility metadata (AriaRole, HelpText, AutomationId) for unnamed controls."""
+        item = self._items.get(element_id)
+        if not item:
+            return ""
+        raw = getattr(item[0], "element", None)
+        if raw is None:
+            return ""
+        parts = []
+        for attr in ("CurrentAriaRole", "CurrentHelpText", "CurrentAutomationId"):
+            try:
+                val = str(getattr(raw, attr, "") or "").strip()
+                if val:
+                    parts.append(val)
+            except Exception:
+                continue
+        return " ".join(parts)
+
+    def neighbor_labels(self, element_id: int, deltas=(-1, 1, 2)) -> list[tuple[str, str]]:
+        """(type, name) of nearby scanned elements around element_id in scan order."""
+        out = []
+        for d in deltas:
+            item = self._items.get(element_id + d)
+            if item:
+                out.append((item[1], item[2]))
+        return out
+
     # ---- keyboard focus and text (no mouse) ----
     def focus(self, element_id: int) -> str:
         """Put the keyboard focus on the element through accessibility (SetFocus: the real mouse does not move)."""

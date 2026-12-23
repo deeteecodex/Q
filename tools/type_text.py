@@ -27,7 +27,15 @@ SENSITIVE_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 SAFE_ENTER_RE = re.compile(
-    r"\b(search|address|url|find|filter|lookup|omnibox)\b",
+    r"\b(search|searchbox|address|url|find|filter|lookup|omnibox)\b",
+    re.IGNORECASE,
+)
+SEARCH_BUTTON_RE = re.compile(
+    r"^\s*(search|find|lookup)\b",
+    re.IGNORECASE,
+)
+RISKY_NEIGHBOR_RE = re.compile(
+    r"\b(send|reply|comment|compose|tweet|message|chat|submit|post|publish|pay|buy|delete|remove|transfer)\b",
     re.IGNORECASE,
 )
 
@@ -53,6 +61,24 @@ SCHEMA = {
 }
 
 
+def _is_unnamed_search_box(eyes, eid: int, ctype: str, hint: str) -> bool:
+    """True when an unnamed Edit/ComboBox is clearly a search bar (UIA search metadata or adjacent Search button)."""
+    if ctype not in ("ComboBox", "Edit"):
+        return False
+    if hint and SAFE_ENTER_RE.search(hint):
+        return True
+    neighbors = eyes.neighbor_labels(eid) if hasattr(eyes, "neighbor_labels") else []
+    has_search_btn = False
+    for ntype, nname in neighbors:
+        if ntype != "Button" or not nname:
+            continue
+        if RISKY_NEIGHBOR_RE.search(nname) or click_element.DANGEROUS_RE.search(nname):
+            return False
+        if SEARCH_BUTTON_RE.search(nname):
+            has_search_btn = True
+    return has_search_btn
+
+
 def is_risky_target(element_id, press_enter: bool = False, user_text: str = "") -> bool:
     """True when Eyes & Hands mode must still ask for confirmation before typing."""
     if click_element.is_dangerous_text(user_text):
@@ -65,10 +91,20 @@ def is_risky_target(element_id, press_enter: bool = False, user_text: str = "") 
     label = eyes.label(eid)
     if label is None:
         return True
-    name = label[1] or ""
+    ctype, raw_name = label
+    name = raw_name or ""
+    hint = eyes.element_hint(eid) if hasattr(eyes, "element_hint") else ""
+    if hasattr(eyes, "is_password") and eyes.is_password(eid):
+        return True
     if SENSITIVE_FIELD_RE.search(name) or click_element.DANGEROUS_RE.search(name):
         return True
-    if press_enter and not SAFE_ENTER_RE.search(name):
+    if hint and (SENSITIVE_FIELD_RE.search(hint) or click_element.DANGEROUS_RE.search(hint)):
+        return True
+    if press_enter:
+        if SAFE_ENTER_RE.search(name):
+            return False
+        if not name.strip() and _is_unnamed_search_box(eyes, eid, ctype, hint):
+            return False
         return True
     return False
 
@@ -81,9 +117,11 @@ def describe(element_id: int, text: str = "", press_enter: bool = False) -> str:
     enter_note = " and press Enter" if press_enter else ""
     if label is None:
         return f"type '{preview}'{enter_note} into element {element_id}"
-    name = label[1].replace("'", "").replace('"', "")[:32]
+    ctype, raw_name = label
+    name = raw_name.replace("'", "").replace('"', "")[:32]
+    target = f"'{name}'" if name else f"unnamed {ctype}"
     title = eyes.title.replace("'", "").replace('"', "")[:24]
-    where = f"'{name}' in {title}" if title else f"'{name}'"
+    where = f"{target} in {title}" if title else target
     return f"type '{preview}'{enter_note} into {where}"
 
 
