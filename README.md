@@ -68,11 +68,48 @@ copy .env.example .env
 
 ### 3. Run
 ```powershell
+# Direct run (shows console logs)
 .\.venv\Scripts\python.exe main.py
+
+# Or silent background launcher (zero console window, ~6 MB RAM when Q is closed)
+wscript.exe run_q_launcher.vbs
 ```
-- **Summon / dismiss Q:** `Ctrl+Alt+Space`
-- **Pull-down Dock:** Hold `Left Shift` on desktop and click the lip
-- **Quit Q:** `Ctrl+Alt+Q` (or **Dock → Config → Quit Q**)
+> **Optional auto-start on login:** Create a shortcut to `run_q_launcher.vbs` and drop it into `shell:startup`.
+
+---
+
+## Controls & How to Use
+
+### Hotkeys & Gestures
+| Action | Control |
+| --- | --- |
+| **Summon / dismiss Q** | `Ctrl+Alt+Space` *(also relaunches Q after `Ctrl+Alt+Q` when using `run_q_launcher.vbs`)* |
+| **Exit Q (free RAM/VRAM)** | `Ctrl+Alt+Q` or **Dock → Config → Quit Q** |
+| **Quit the background launcher** | `Ctrl+Alt+Shift+Q` *(after Q is exited)*. To start again, double-click **`run_q_launcher.vbs`** (or run `main.py`). |
+| **Eyes & Hands mode** | Hold the **Dynamic Island pill** (`1 s`) or hold the **Dock `Hands` button** (`0.75 s`). Click once to turn off. |
+| **Hold-to-talk Dictation** | Toggle dictation on the island's mic button, then hold **`Right Ctrl`** and speak (tidied & pasted into the focused box) |
+| **Circle to Search** | Click the **Circle** button on the island pill, then circle anything on screen |
+| **Pause / Resume** | Click the **Pause** button on the island pill (or `/pause` / `/resume`) |
+| **Pull-down Dock v2** | Hold **`Left Shift`** on the Windows desktop and click the peeking lip |
+
+### Dock v2 & Slash Commands
+- **Menu tabs:** `Chat` (text + screenshot paste), `Debug` (live log tail + embedded PowerShell), `Config` (seasonal lip effect, schedule reminders toggle, **LLM Engine** `OpenAI` / `Local` auto-detector + hot-swap, logs, quit).
+- **App blobs** (drag to reorder): `Spotify` (GSMTC or optional Premium API), `Gmail`, `GCal & Tasks`, `CTA` (Clipboard to Action / `yt-dlp`), and `Keys` (atomic `.env` vault).
+- **Slash commands** (type `/help` in Chat):
+  ```text
+  /hands [on|off]   toggle Eyes & Hands
+  /pause | /resume  pause or resume mic & VAD
+  /voice [on|off]   speak dock replies aloud
+  /say <text>       speak text verbatim (Kokoro)
+  /timer 5m [label] start/pause/resume/stop split-pill timer
+  /mem [forget x]   list or forget saved facts
+  /cost             OpenAI spend + ElevenLabs credits
+  /season <name>    auto|winter|summer|monsoon|autumn
+  /debug            open live console tab
+  /clear [all]      clear feed (all = +brain history)
+  /quit             exit Q cleanly
+  ```
+- **Optional Google Workspace panels (`Gmail`, `GCal & Tasks`):** drop your Google Desktop OAuth client JSON at `data/google_credentials.json` (gitignored); Q creates `data/google_token.json` on first sign-in.
 
 > **Note on local model size:** Multi-step **Hands Mode** (UIA clicking, typing, scrolling) runs reliably on **7B–14B+ tool-calling models** (8–16 GB+ VRAM). Smaller 3B–4B models work best for chat, dictation cleanup, memory curation, and simple 1-step tools.
 
