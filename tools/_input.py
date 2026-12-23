@@ -184,8 +184,8 @@ def foreground_title() -> str:
     return _window_title(_user32.GetForegroundWindow())
 
 
-def foreground_center() -> tuple[int, int] | None:
-    """Centre (x, y) in real screen pixels of the foreground window, or None if no valid window."""
+def foreground_rect() -> tuple[int, int, int, int] | None:
+    """Bounds (left, top, right, bottom) in real screen pixels of the foreground window, or None if invalid."""
     hwnd = _user32.GetForegroundWindow()
     if not hwnd:
         return None
@@ -194,7 +194,13 @@ def foreground_center() -> tuple[int, int] | None:
         return None
     if rect.right <= rect.left or rect.bottom <= rect.top:
         return None
-    return (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def foreground_center() -> tuple[int, int] | None:
+    """Centre (x, y) in real screen pixels of the foreground window, or None if no valid window."""
+    r = foreground_rect()
+    return ((r[0] + r[2]) // 2, (r[1] + r[3]) // 2) if r else None
 
 
 def is_brave_front() -> bool:

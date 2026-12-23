@@ -15,9 +15,9 @@ model can tell me in words.
 
 import json
 
-from . import add_event, add_task, click_element, context_action, delete_item, demo_risky, draft_email, focus_window, list_schedule, list_windows, local_search, look_screen, new_tab_search, open_app, open_url, read_window, scroll_window, type_text, web_search
+from . import add_event, add_task, click_element, context_action, delete_item, demo_risky, draft_email, focus_window, list_schedule, list_windows, local_search, look_screen, new_tab_search, open_app, open_url, press_key, read_window, scroll_window, swipe, type_text, web_search
 
-TOOLS = [open_app, open_url, list_windows, focus_window, list_schedule, add_task, add_event, delete_item, draft_email, look_screen, read_window, click_element, context_action, type_text, scroll_window, new_tab_search, web_search, local_search] + ([demo_risky] if demo_risky.ENABLED else [])   # the demo only exists while ENABLED
+TOOLS = [open_app, open_url, list_windows, focus_window, list_schedule, add_task, add_event, delete_item, draft_email, look_screen, read_window, click_element, context_action, type_text, press_key, swipe, scroll_window, new_tab_search, web_search, local_search] + ([demo_risky] if demo_risky.ENABLED else [])   # the demo only exists while ENABLED
 
 SCHEMAS = [tool.SCHEMA for tool in TOOLS if not getattr(tool, "LOCAL_ONLY", False)]
 _BY_NAME = {tool.SCHEMA["name"]: tool for tool in TOOLS if tool.SCHEMA.get("type") == "function"}  # hosted tools (web_search) are run by OpenAI, not by us

@@ -103,11 +103,27 @@ _MULTI_STEP_RE = re.compile(
 )
 
 
+_SIMPLE_SITE_SEARCH_RE = re.compile(
+    r"^\s*(?:please\s+|can you\s+|could you\s+)?"
+    r"(?:open|go to|switch to)\s+(?:youtube|google|wikipedia|brave|chrome|edge|my browser|the browser)\s+"
+    r"and\s+(?:just\s+)?search(?:\s+(?:for|youtube|google|wikipedia))*\s+"
+    r"(?!.*\b(?:then|and\s+(?:play|click|open|select|press|scroll|type|download|share|like|subscribe))\b)"
+    r"[^,.!?]+[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def pick_route(user_text: str, round_no: int = 0, has_image: bool = False, escalate: bool = False) -> tuple[str, str]:
-    """Cache-friendly hybrid router: keep normal turns (including simple tool confirmation rounds)
-    on gpt-6-luna (medium) so the prompt cache stays warm and fast. Escalate to gpt-6.1-terra (medium)
-    only for images, genuinely complex multi-step planning, or retries after a tool failure."""
-    if has_image or escalate or _MULTI_STEP_RE.search(user_text or ""):
+    """Cache-friendly hybrid router: keep normal turns (including simple tool confirmation rounds
+    and one-call site searches like 'open YouTube and search for Eminem') on gpt-6-luna (medium)
+    so the prompt cache stays warm and fast. Escalate to gpt-6.1-terra (medium) only for images,
+    genuinely complex multi-step planning, or retries after a tool failure."""
+    text = user_text or ""
+    if has_image or escalate:
+        return SMART_MODEL, SMART_EFFORT
+    if _SIMPLE_SITE_SEARCH_RE.match(text):
+        return FAST_MODEL, FAST_EFFORT
+    if _MULTI_STEP_RE.search(text):
         return SMART_MODEL, SMART_EFFORT
     return FAST_MODEL, FAST_EFFORT
 
@@ -189,7 +205,9 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
             "Whenever I ask to delete, copy, cut, rename, share, inspect, or check properties of an item or file, "
             "use read_window then context_action(element_id, action) — it right-clicks and picks the live menu item in one step. "
             "NEVER left-click a file with click_element when I asked to delete, copy, or rename it. "
-            "Use read_window then type_text to type into any input box or editor, and scroll_window to scroll. "
+            "Use read_window then type_text to type into any input box or editor, press_key for arrow/game/navigation keys "
+            "(like Up/Down/Left/Right in 2048, Space, Escape, Tab), swipe for smooth drag gestures (distinct from scrolling), "
+            "and scroll_window for mouse-wheel scrolling. "
             "When read_window already shows a search input box (like 'Search', 'What do you want to play?', or an "
             "unnamed ComboBox next to a Search button), call type_text directly instead of clicking the Search "
             "icon first. Do not call look_screen just because a page is still loading — read_window waits briefly "
