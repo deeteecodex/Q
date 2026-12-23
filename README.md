@@ -71,7 +71,7 @@ copy .env.example .env
 .\.venv\Scripts\python.exe main.py
 ```
 - **Summon / dismiss Q:** `Ctrl+Alt+Space`
-- **Pull-down Dock:** Hold `Left Shift` on desktop (or `Right Alt`, depending on your hotkey config) and click the lip
+- **Pull-down Dock:** Hold `Left Shift` on desktop and click the lip
 - **Quit Q:** `Ctrl+Alt+Q` (or **Dock → Config → Quit Q**)
 
 > **Note on local model size:** Multi-step **Hands Mode** (UIA clicking, typing, scrolling) runs reliably on **7B–14B+ tool-calling models** (8–16 GB+ VRAM). Smaller 3B–4B models work best for chat, dictation cleanup, memory curation, and simple 1-step tools.

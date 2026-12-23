@@ -1,7 +1,7 @@
 """text_feed.py - Q's iOS-inspired smoked liquid-glass pull-lip and dropdown Text Feed dock.
 
 How it works:
-* On the Windows desktop (foreground window is Progman / WorkerW), holding Right Alt (VK_RMENU, polled
+* On the Windows desktop (foreground window is Progman / WorkerW), holding Left Shift (polled
   via GetAsyncKeyState with zero global hooks) reveals a slim smoked liquid-glass pull-lip peeking
   behind Q's island pill, with seasonal particle effects on its left and right wings.
 * Clicking the pull-lip plays the muffled card-swipe "dropdown" SFX and smoothly springs open the
@@ -2556,7 +2556,7 @@ class TextFeedDock(QWidget):
         extra = f"\nLocal scan    {self._local_note}" if getattr(self, "_local_note", "") else ""
         self._cfg_info.setText(
             f"LLM backend   {bcfg.provider} · {bcfg.label()}\n"
-            f"Hold key      Right Alt (desktop only)\n"
+            f"Hold key      Left Shift (desktop only)\n"
             f"Season now    {season_now} ({self._season_override})\n"
             f"Dock replies  {reply_mode}\n"
             f"OpenAI        {oa_spent} spent · {oa_left} left\n"
@@ -3213,9 +3213,9 @@ class TextFeedDock(QWidget):
         p.drawPath(path)
 
 
-# ---- Desktop Right-Alt Hold Controller -----------------------------------
+# ---- Desktop Left-Shift Hold Controller ----------------------------------
 class PullLipController:
-    """Polls Right Alt (zero global hooks) and reveals PullLipWindow only on the desktop."""
+    """Polls Left Shift (zero global hooks) and reveals PullLipWindow only on the desktop."""
 
     def __init__(self, lip: PullLipWindow, dock: TextFeedDock, island: QWidget | None = None) -> None:
         self.lip = lip
