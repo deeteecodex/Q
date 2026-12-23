@@ -1,0 +1,90 @@
+/*
+ * Based on DESIGN.md: Colors, Typography, Elevation & Depth, Shapes,
+ * and Components (cards, buttons, inputs and pill tabs).
+ * Palette: #07080a #0d0d0d #101111 #121212 #242728 #f4f4f6
+ * #9c9c9d #ff6161 #ffc533 #59d499; white primary action.
+ */
+#LinkToast, #TextFeedWindow {
+    background-color: rgba(13, 13, 13, 235);
+    color: #f4f4f6;
+    border: 1px solid rgba(255, 255, 255, 45);
+    border-radius: 12px;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-size: 14px;
+}
+#LinkToastTitle, #LinkToastUrl, #LinkToastHint {
+    background-color: transparent;
+    border: none;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+}
+#LinkToastTitle { color: #f4f4f6; font-size: 14px; font-weight: 600; }
+#LinkToastUrl { color: #9c9c9d; font-size: 13px; }
+#LinkToastHint { color: #9c9c9d; font-size: 12px; }
+#LinkToastClose {
+    background-color: #101111;
+    color: #cdcdcd;
+    border: 1px solid #242728;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-size: 14px;
+}
+#LinkToastClose:hover { background-color: #18191a; color: #ffffff; }
+#LinkToastClose:pressed { background-color: #242728; }
+#LinkToastClose:focus { border: 1px solid rgba(255, 255, 255, 90); }
+#LinkToastClose:disabled {
+    background-color: #101111; color: #6a6b6c; border: 1px solid #242728;
+}
+#TextFeedLog {
+    background-color: #101111;
+    color: #f4f4f6;
+    border: 1px solid #242728;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-family: "Google Sans Code", "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    selection-background-color: #434345;
+    selection-color: #ffffff;
+}
+#TextFeedInput {
+    background-color: #101111;
+    color: #f4f4f6;
+    border: 1px solid #242728;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-family: "Google Sans", "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-size: 14px;
+    selection-background-color: #434345;
+    selection-color: #ffffff;
+}
+#TextFeedLog:focus, #TextFeedInput:focus { border: 1px solid rgba(255, 255, 255, 80); }
+#TextFeedLog:disabled, #TextFeedInput:disabled { color: #6a6b6c; }
+#TextFeedSend {
+    background-color: #ffffff;
+    color: #000000;
+    border: 1px solid #ffffff;
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+}
+#TextFeedSend:hover { background-color: #f4f4f6; border-color: #f4f4f6; }
+#TextFeedSend:pressed { background-color: #e8e8e8; border-color: #e8e8e8; }
+#TextFeedSend:focus { border: 1px solid #9c9c9d; }
+#TextFeedSend:disabled { background-color: #101111; color: #6a6b6c; border: 1px solid #242728; }
+QToolTip {
+    background-color: #121212; color: #f4f4f6;
+    border: 1px solid #434345; border-radius: 6px; padding: 4px 8px;
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif; font-size: 12px;
+}
+QScrollBar:vertical { background-color: #101111; width: 10px; margin: 0px; border: none; }
+QScrollBar:horizontal { background-color: #101111; height: 10px; margin: 0px; border: none; }
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background-color: #434345; border-radius: 5px; }
+QScrollBar::handle:vertical { min-height: 24px; }
+QScrollBar::handle:horizontal { min-width: 24px; }
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background-color: #6a6b6c; }
+QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed { background-color: #9c9c9d; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background-color: transparent; }

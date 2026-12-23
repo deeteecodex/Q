@@ -1,0 +1,15 @@
+PySide6>=6.7
+pynput>=1.7
+sounddevice>=0.4
+numpy>=1.26
+silero-vad-lite>=0.4
+faster-whisper>=1.1
+kokoro-onnx>=0.4
+openai>=1.0
+python-dotenv>=1.0
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+httpx>=0.27
+mss
+pywinauto
+pillow

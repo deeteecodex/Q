@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+models/
+data/
+.env
+.idea/
+graphify-out/
+*_out/
+aurora_gpu/*.qsb
+logs/
+*.lnk
+Q.md

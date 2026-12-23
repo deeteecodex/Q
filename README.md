@@ -1,0 +1,105 @@
+# Q
+
+**A local-first, zero-screen-streaming desktop voice assistant for Windows — bring your own model (Ollama, LM Studio, or Cloud).**
+
+Cloud computer-use agents stream your live desktop to remote servers. **Q doesn't.** Your screen stays on your machine, UI inspection runs locally through the Windows Accessibility (UIA) tree, voice recognition runs locally on your GPU, and you pick the LLM engine — 100% local via Ollama/LM Studio, or your own OpenAI-compatible API key.
+
+---
+
+## Highlights
+
+- **Local-first privacy:** No background screen recording, no desktop video streaming. Actions inspect the live Windows UIA tree (element names/types/bounds only) and only capture an in-memory screenshot when you explicitly ask.
+- **Bring Your Own Model (`llm_backend.py`):**
+  - **Local:** Auto-detects **Ollama** (`localhost:11434`) and **LM Studio** (`127.0.0.1:1234`) right inside **Dock → Config → LLM Engine**, with live hot-swapping and zero restart.
+  - **Cloud:** OpenAI Responses API (`gpt-6-luna` / `gpt-6.1-terra` hybrid routing with prompt caching intact).
+  - **Mix & match:** Keep a cloud model for the main brain while offloading memory curation and dictation cleanup to a free local model via `.env`.
+- **Voice that coexists with local models:**
+  - **STT:** Local `faster-whisper` (`distil-large-v3`) on GPU + Silero VAD + hallucination filtering.
+  - **TTS:** Expressive **ElevenLabs** (works seamlessly alongside local LLMs!) with automatic free local **Kokoro** fallback when offline, without a key, or at your monthly credit cap.
+- **Eyes & Hands desktop control:** Multi-step agent loop with a visible ghost cursor, dynamic Start Menu app launcher, background window switching, scrolling, context-menu actions, and a spoken **ConfirmGate** before risky actions.
+- **Ambient Windows UI:** GPU-accelerated Direct3D 11 border aurora, Dynamic Island, mitosis **Split Pill** timers (`/timer 5m`), bottom-right schedule reminders, and a pull-down **Dock v2** (`Chat`, `Debug` + PowerShell, `Config`, `Spotify`, `Gmail`, `GCal & Tasks`, `CTA`, and an atomic `.env` `Keys` vault).
+- **Web search everywhere:** Uses hosted `web_search` on OpenAI, and automatically swaps in a zero-dependency local `search_web` tool (**SearXNG** if `SEARXNG_URL` is set, otherwise **DuckDuckGo Lite**) on local backends.
+- **Persistent local memory:** Plain-text files in `data/memory/` (`facts.json`, `summary.md`, `history.json`) with automatic secret filtering.
+
+---
+
+## Quick Start (Windows 11)
+
+### 1. Install
+```powershell
+git clone https://github.com/deeteecodex/Q.git
+cd Q
+uv venv
+.\.venv\Scripts\activate
+uv pip install -r requirements.txt
+```
+*(Or use standard `python -m venv .venv` and `pip install -r requirements.txt`.)*
+
+### 2. Configure `.env`
+```powershell
+copy .env.example .env
+```
+
+- **100% Local (Ollama):**
+  1. Install [Ollama](https://ollama.com/) and pull a tool-calling model (set context length to at least `8192`, e.g. `OLLAMA_CONTEXT_LENGTH=8192`, so Q's prompt and UIA element list don't get truncated):
+     ```powershell
+     ollama pull qwen2.5:7b
+     ```
+  2. Set in `.env` (no OpenAI key required):
+     ```env
+     LLM_PROVIDER=ollama
+     LLM_FAST_MODEL=qwen2.5:7b
+     # LLM_VISION=false   # if using a text-only model
+     ```
+  3. Or launch Q and pick your running Ollama / LM Studio model directly in **Dock → Config → LLM Engine**.
+
+- **Cloud (OpenAI) + Optional Local Background Jobs:**
+  ```env
+  LLM_PROVIDER=openai
+  OPENAI_API_KEY=your-key-here
+  # Optional: offload tiny background calls to local Ollama for $0
+  # CURATOR_PROVIDER=ollama
+  # CURATOR_MODEL=llama3.2:3b
+  # DICTATION_PROVIDER=ollama
+  # DICTATION_MODEL=llama3.2:3b
+  ```
+
+- **Voice (optional):** Leave `ELEVENLABS_API_KEY` blank for 100% free local **Kokoro** TTS, or add your own ElevenLabs key + voice ID alongside any local or cloud LLM.
+
+### 3. Run
+```powershell
+.\.venv\Scripts\python.exe main.py
+```
+- **Summon / dismiss Q:** `Ctrl+Alt+Space`
+- **Pull-down Dock:** Hold `Left Shift` on desktop (or `Right Alt`, depending on your hotkey config) and click the lip
+- **Quit Q:** `Ctrl+Alt+Q` (or **Dock → Config → Quit Q**)
+
+> **Note on local model size:** Multi-step **Hands Mode** (UIA clicking, typing, scrolling) runs reliably on **7B–14B+ tool-calling models** (8–16 GB+ VRAM). Smaller 3B–4B models work best for chat, dictation cleanup, memory curation, and simple 1-step tools.
+
+---
+
+## Architecture
+
+```text
+Mic (PortAudio) -> Silero VAD -> faster-whisper (local GPU) -> TurnManager
+   -> BrainWorker (llm_backend.py: OpenAI Responses OR Ollama/OpenAI-compat Chat Completions)
+      -> tools/ (UIA Eyes & Hands, dynamic app launcher, Google tools, local/hosted web search)
+      -> ConfirmGate (spoken yes/no for risky actions)
+      -> MemoryStore / MemoryCurator (plain files in data/memory/)
+   -> TtsWorker (ElevenLabs stream -> free local Kokoro fallback)
+   -> GPU Aurora (D3D11) + Dynamic Island + Dock v2 + Split Pill + LinkToast
+```
+
+---
+
+## Security & Privacy
+
+- `.env`, `data/`, `logs/`, `models/`, and `*.lnk` are gitignored — your keys, OAuth tokens, memory, and logs never leave your machine unless you point Q at a cloud API.
+- Risky desktop actions are gated in Python code (`ConfirmGate`), never trusted solely to the LLM prompt.
+- `MemoryStore` blocks secret-like strings (API keys, card numbers, passwords) in code before writing to disk.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

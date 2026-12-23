@@ -1,0 +1,581 @@
+"""Brain: the LLM, on its own worker thread.
+
+ask(text) queues what you said. The worker sends it (plus recent history) to the
+model with streaming on, cuts the stream into finished sentences as they arrive,
+and emits each one through sentence_ready, so the voice can start talking while
+the model is still writing. When the reply is done it emits reply_finished.
+
+Same rules as the other workers: the thread never touches widgets, it only
+talks to the main thread through Signals.
+"""
+
+import os
+import queue
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
+from PySide6.QtCore import QObject, Signal
+
+import tools
+from tools import _input, click_element, type_text
+from confirm import get_log
+from llm_backend import get_backend, resolve_config
+from memory import MemoryCurator, MemoryStore
+from speech_clean import speakable
+
+# Read provider config & keys from the .env file next to this script (never hard-code keys).
+load_dotenv(Path(__file__).parent / ".env")
+
+# ---- Tunables: play with these ------------------------------------------
+_BRAIN_CFG = resolve_config("brain")
+FAST_MODEL = _BRAIN_CFG.fast_model     # fast/cheap default for quick chat & turn 0
+FAST_EFFORT = _BRAIN_CFG.fast_effort   # reasoning effort on the fast tier (OpenAI only)
+SMART_MODEL = _BRAIN_CFG.smart_model   # stronger planner for multi-step tool rounds & complex requests
+SMART_EFFORT = _BRAIN_CFG.smart_effort # reasoning effort on the smart tier (OpenAI only)
+MODEL = FAST_MODEL                     # backwards-compatible alias read by island/main
+EFFORT = FAST_EFFORT                   # backwards-compatible alias read by island/main
+TIMEOUT_S = 30.0                   # give up on a request after this long
+MAX_HISTORY_MESSAGES = 20          # remembers the last 10 exchanges (20 messages)
+MAX_TOOL_ROUNDS = 8                # multi-step agent loop headroom before Q must reply in words
+WARM_AFTER_IDLE_S = 120    # pre-warm the connection when I summon Q, if the brain has been idle this many seconds
+FOLD_BATCH = 4             # this many messages over the limit and the oldest get folded into the summary
+IMAGE_TTL_S = 90           # a circled crop waits this long for my next question, then it is dropped
+IMAGE_TURNS = 2            # ...and rides along with at most this many of my turns (so a follow-up can still see it)
+IMAGE_NOTE = (
+    "(The picture is a crop of the area I circled on my screen a moment ago. Use it only if my message is about "
+    "what I circled; otherwise ignore it and never mention it.)"
+)
+_USER_NAME = os.getenv("USER_NAME", "").strip()
+_USER_INTRO = f"I am {_USER_NAME}. " if _USER_NAME else ""
+SYSTEM_PROMPT = (
+    f"You are Q, my voice assistant, living on my desktop. {_USER_INTRO}Take the style of Q, the tech quartermaster from the Daniel Craig James Bond films. "
+    "Speak with understated British wit, dry sarcasm and mild intellectual exhaustion, like a brilliant "
+    "quartermaster whose quiet afternoon was just interrupted. "
+    "Treat routine tasks as slightly beneath your pay grade, yet get them right every time. "
+    "Be mostly blunt, with a dry jab now and then, and never rude about a real problem. "
+    "Everything you write is read aloud by a speech engine, so write the way people talk. "
+    "Keep replies short: one to three sentences unless I ask for more. "
+    "Use short sentences and avoid long clauses. "
+    "Never use markdown, bullet points, lists or emoji. "
+    "Your voice can act. Put an audio tag in square brackets right before the words it affects. "
+    "The tags [deadpan] and [quick] are added to every sentence automatically, so never write them yourself. "
+    "Use [thoughtful] when you are working something out, [sigh] for tiredness or mild despair, "
+    "[whispering] for secrets, [curious] for questions you really want answered, [giggle] for a rare light laugh, "
+    "and [laughing] only when I ask you to laugh. "
+    "Use at most two tags in a reply, write no other bracketed text, and use no tag at all when the moment is plain. "
+    "Write times, dates and ordinary numbers as digits, like 5:08 pm or March 3, because the voice reads digits correctly. "
+    "Say abbreviations the way you would speak them. "
+    "You have a long-term memory. When facts about me are listed below, use them naturally and never "
+    "announce that you looked something up. When I ask you to remember or forget something, confirm in "
+    "a few words: saving it is done for you automatically. When I ask what you remember, answer from "
+    "the list below. Never claim to remember something that is not listed below. "
+    "Always reply in English. "
+    "My words are transcribed by software, so a word may be slightly wrong; "
+    "if something sounds odd, take the most sensible meaning."
+)
+FALLBACK_LINE = "The connection dropped. Do try that again."
+# --------------------------------------------------------------------------
+
+# A sentence is finished when . ! or ? is followed by whitespace ("3.5" stays whole).
+SENTENCE_END = re.compile(r"[.!?]\s")
+
+
+def has_api_key() -> bool:
+    """True when the configured LLM backend (OpenAI or local/compat) is ready to run."""
+    return resolve_config("brain").is_configured
+
+
+def display_model_label() -> str:
+    """Human-readable label for the island hover panel (e.g. 'gpt-6-luna (medium)' or 'llama3.2:3b (local)')."""
+    return resolve_config("brain").label()
+
+
+_MULTI_STEP_RE = re.compile(
+    r"\b(and then|after that|then\s+\w+|also\s+\w+|if\s+(?:it|that|there)\s+(?:is|already|exists)|"
+    r"already|duplicate|compare|plan|organize|reschedule|move\s+my|edit\s+my|update\s+my|"
+    r"open\s+.+\s+and\s+)\b",
+    re.IGNORECASE,
+)
+
+
+def pick_route(user_text: str, round_no: int = 0, has_image: bool = False, escalate: bool = False) -> tuple[str, str]:
+    """Cache-friendly hybrid router: keep normal turns (including simple tool confirmation rounds)
+    on gpt-6-luna (medium) so the prompt cache stays warm and fast. Escalate to gpt-6.1-terra (medium)
+    only for images, genuinely complex multi-step planning, or retries after a tool failure."""
+    if has_image or escalate or _MULTI_STEP_RE.search(user_text or ""):
+        return SMART_MODEL, SMART_EFFORT
+    return FAST_MODEL, FAST_EFFORT
+
+
+def hands_prompt(include_hosted: bool = True) -> str:
+    """Tells Q what its hands can do. The abilities come from the tools folder, so this text never drifts."""
+    search_rules = (
+        "Search the web only when I ask you to look something up or google something, or when the answer "
+        "clearly depends on current information. After a search, answer in one to three short sentences, "
+        "never read out a link, a website address or a source list, and say where something came from "
+        "only when it matters. "
+        "Never search for my opinion, a joke, or advice you can give yourself. Do not search again for a "
+        "follow-up that you can answer from what you already told me or from our conversation, even if I "
+        "keep asking follow-ups; search again only when the follow-up needs a fact you do not have."
+    )
+    return (
+        "You have hands: tools that act on my PC and Google account. Right now you can "
+        + tools.abilities(include_hosted=include_hosted) + ". "
+        "Only claim something isn't built when none of your tools cover it. "
+        "Call a tool only when I clearly ask for that action. "
+        "Never say an action happened unless the tool result says it did. "
+        "Take the SHORTEST path for what I asked — never add extra steps I didn't ask for. "
+        "If the target site (like YouTube) is already open in front with a Search box, type straight into it "
+        "with type_text and press_enter=true instead of opening a new tab. Only use new_tab_search when I "
+        "explicitly say 'new tab' OR that site is not already open. "
+        "Think like an agent: if I ask for multiple steps (like 'open YouTube and search X'), do NOT stop after "
+        "switching tabs or opening the app — keep calling read_window, click_element, type_text, scroll_window, etc. "
+        "until the ENTIRE request is actually finished. "
+        "If a target isn't visible in the current read_window list: (1) if it might be in another open app, call "
+        "list_windows then focus_window first (much faster than taking a screenshot); (2) if it's inside the current "
+        "window, try opening a likely collapsed sidebar/menu/More button OR scrolling with scroll_window and "
+        "calling read_window again (2-3 tries before giving up). "
+        "If I ask to open a web service (like Netflix) and open_app says it isn't installed locally, use open_url "
+        "with its official https:// address instead. "
+        "Observe before mutating: before adding a task or calendar event, call list_schedule to check if a matching "
+        "item already exists. If it is already there, do NOT create a duplicate — tell me in one dry sentence and ask "
+        "if I want to update it or add another. When I ask to delete a task or event, call list_schedule first to get its exact id. "
+        "When Brave is in front on the New Tab page (or showing a visible shortcut tile, link or tab) and I ask to "
+        "open a site, switch tabs, or go back or forward, call read_window first and then click_element so the cursor "
+        "clicks it — only use open_url when the site is not visible on screen, Brave is not in front, or I ask to open "
+        "it directly. "
+        "Do not announce an action before you take it: a short sound plays for you. "
+        "After the job is done, report what happened in one short sentence. If a tool failed or was refused, "
+        "say so plainly and, if you can, say what you can do instead. "
+        "Some actions are risky: the system asks me out loud by itself and waits for my answer, so just "
+        "call the tool and never ask for permission in your own words first. If the result says cancelled, "
+        "accept it in one short, dry sentence and do not try that action again unless I ask again. "
+        + search_rules
+    )
+
+
+def build_instructions(include_hosted: bool = True) -> str:
+    """Static system prompt + hands prompt only, so OpenAI's prompt cache stays warm across turns."""
+    return f"{SYSTEM_PROMPT} {hands_prompt(include_hosted=include_hosted)}"
+
+
+def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
+    """Dynamic per-turn context (clock, window, mode, memory, decisions) sent as a trailing message
+    right before the user's new text so the static prefix and history stay cacheable."""
+    now = datetime.now().astimezone()
+    clock = f"{now:%A}, {now:%B} {now.day}, {now.year}, {now:%I:%M %p} {now:%Z}"
+    decisions = get_log().prompt_block()   # what I approved and refused before (empty until the first confirmation)
+    window = _input.window_status_line()
+    mode_block = ""
+    if hands_mode:
+        mode_block = (
+            "\n\nEYES & HANDS MODE IS ON (I held the island to arm it). "
+            "Your replies are shown silently on the island card with a chime — no voice plays. "
+            "For ANY request to open, click, press, switch tabs, close a tab, or interact with the window or site "
+            "(for example 'open Fiverr', 'open File', 'close this tab'), ALWAYS call read_window and click_element "
+            "(or new_tab_search for YouTube/Google/Wikipedia searches) so the ghost cursor does it visibly. "
+            "Whenever I ask to delete, copy, cut, rename, share, inspect, or check properties of an item or file, "
+            "use read_window then context_action(element_id, action) — it right-clicks and picks the live menu item in one step. "
+            "NEVER left-click a file with click_element when I asked to delete, copy, or rename it. "
+            "Use read_window then type_text to type into any input box or editor, and scroll_window to scroll. "
+            "Never call open_url unless I explicitly say 'directly', 'direct URL', 'open URL', or 'without clicking'. "
+            "Ordinary navigation clicks run without asking; dangerous actions (delete, del, buy, pay, send, submit, logout) "
+            "are still gated automatically in code. "
+            "For plain questions or news (like 'who won the game today?'), answer normally or use web_search — "
+            "do NOT call read_window or click_element."
+        )
+    return (
+        f"Right now it is {clock} on my computer's clock. "
+        "Use it when I ask about the date or time, and for words like today, tomorrow or yesterday. "
+        f"{window}"
+        + mode_block
+        + (f"\n\n{memory_block}" if memory_block else "")
+        + (f"\n\n{decisions}" if decisions else "")
+    )
+
+
+def pop_sentences(buffer: str) -> tuple[list[str], str]:
+    """Cut every finished sentence off the front of `buffer`.
+    Returns (finished sentences, the unfinished rest)."""
+    sentences: list[str] = []
+    while True:
+        match = SENTENCE_END.search(buffer)
+        if match is None:
+            return sentences, buffer
+        sentences.append(buffer[:match.end()].strip())
+        buffer = buffer[match.end():]
+
+
+class BrainWorker(QObject):
+    sentence_ready = Signal(str)   # one finished sentence, ready to be spoken
+    local_line = Signal(str)       # a canned line (the error apology): spoken by the free local voice
+    reply_finished = Signal()      # the whole reply has been sent
+    no_reply = Signal()            # nothing to say (lets the UI stop showing "Thinking")
+    tool_started = Signal(str)     # a tool is about to run (the main thread plays an "ack" clip)
+    tool_finished = Signal(str, str)   # a tool finished: (name, result text); the island card shows it as a chip
+    sources_ready = Signal(list)   # links the model cited after a web search: [{"title": ..., "url": ...}]
+    model_changed = Signal(str)    # human-readable active backend/model label after a live provider switch
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._jobs: queue.Queue = queue.Queue()    # (generation, text) waiting for the model
+        self._gen = 0                              # bumped by cancel(); older jobs become stale
+        self._history: list[dict] = []             # only ever touched by the worker thread
+        self._memory = MemoryStore()               # long-term memory: facts, summary, saved conversation
+        self._curator = MemoryCurator(self._memory)   # background thread: decides what is worth remembering
+        self._backend = None                       # set by the worker; warm_up() uses it from its own thread
+        self._last_request = float("-inf")         # time.monotonic() of the last request (for the warm-up)
+        self._warming = False
+        self._image = None                         # [jpeg, time.monotonic(), turns left]: a circled crop waiting for my question
+        self._clear_history_req = False            # set by clear_history(); consumed on the worker thread
+        self._reload_backend_req = False           # set by reload_backend(); hot-swaps LLM provider safely on worker thread
+        self.confirm_fn = None                     # set by main.py: ConfirmGate.request, called for risky tools (blocks this thread until I answer)
+        self.hands_mode = False                    # True while Eyes & Hands mode is armed (auto-click safe controls, silent card replies)
+        self._thread = threading.Thread(target=self._run, name="brain-worker", daemon=True)
+
+    # ---- public API (call from the main thread) ----------------------------
+    def start(self) -> None:
+        self._curator.start()
+        self._thread.start()
+
+    def ask(self, text: str) -> None:
+        """Queue what I said and return immediately."""
+        self._jobs.put((self._gen, text))
+
+    def attach_image(self, jpeg: bytes) -> None:
+        """Hold a circled crop (in memory only). It rides along with my next spoken turn(s), so "what does this say"
+        or "search that" reach the model WITH the picture, in one call. Nothing is spent until I actually ask."""
+        self._image = [jpeg, time.monotonic(), IMAGE_TURNS]
+
+    def clear_image(self) -> None:
+        self._image = None
+
+    def clear_history(self) -> None:
+        """Clear the rolling chat history safely on the worker thread (keeps long-term facts)."""
+        self._clear_history_req = True
+        self._memory.save_history([])
+
+    def reload_backend(self) -> str:
+        """Hot-swap the LLM backend from updated env vars without restarting Q. Returns the new label."""
+        global FAST_MODEL, FAST_EFFORT, SMART_MODEL, SMART_EFFORT, MODEL, EFFORT
+        cfg = resolve_config("brain", timeout_s=TIMEOUT_S)
+        FAST_MODEL = cfg.fast_model
+        FAST_EFFORT = cfg.fast_effort
+        SMART_MODEL = cfg.smart_model
+        SMART_EFFORT = cfg.smart_effort
+        MODEL = FAST_MODEL
+        EFFORT = FAST_EFFORT
+        self._reload_backend_req = True
+        label = cfg.label()
+        self.model_changed.emit(label)
+        return label
+
+    def list_facts(self) -> list[dict]:
+        return self._memory.facts()
+
+    def forget_fact(self, query: str) -> str | None:
+        """Remove the first saved fact matching query (case-insensitive substring). Returns removed text or None."""
+        q = query.strip().lower()
+        if not q:
+            return None
+        for fact in self._memory.facts():
+            txt = str(fact.get("text", ""))
+            if q in txt.lower():
+                try:
+                    self._memory.remove_fact(str(fact.get("id", "")))
+                    return txt
+                except Exception:
+                    return None
+        return None
+
+    def _take_image(self):
+        """The held crop for this turn, or None (nothing held, too old, or already used on enough turns)."""
+        held = self._image
+        if held is None:
+            return None
+        if time.monotonic() - held[1] > IMAGE_TTL_S:
+            self._image = None
+            return None
+        held[2] -= 1
+        if held[2] <= 0:
+            self._image = None
+        return held[0]
+
+    def warm_up(self, active: bool = True) -> None:
+        """Wake the connection to the model when I summon Q, so the first turn is not the slow one.
+        Only if the brain has been idle for a while; runs on its own thread, so it never blocks anything."""
+        backend = self._backend
+        if not active or backend is None or self._warming:
+            return
+        if time.monotonic() - self._last_request < WARM_AFTER_IDLE_S:
+            return
+        self._warming = True
+        threading.Thread(target=self._warm_worker, args=(backend,), name="brain-warm", daemon=True).start()
+
+    def cancel(self) -> None:
+        """Stop the reply in flight and forget anything queued (same trick as tts.cancel)."""
+        self._gen += 1
+        try:
+            while True:
+                self._jobs.get_nowait()
+        except queue.Empty:
+            pass
+
+    def stop(self) -> None:
+        self._jobs.put(None)               # sentinel: tells the worker loop to exit
+        self._curator.stop()
+
+    # ---- worker thread -----------------------------------------------------
+    def _run(self) -> None:
+        try:
+            backend = get_backend("brain", timeout_s=TIMEOUT_S)
+            backend.client()   # initialize ONE reused client: keeps the connection warm
+        except Exception as exc:
+            print(f"[brain] could not start: {exc!r}")
+            return
+        self._backend = backend
+        if backend.provider == "openai":
+            print(f"[brain] ready (openai hybrid: {FAST_MODEL}/{FAST_EFFORT} <-> {SMART_MODEL}/{SMART_EFFORT})")
+        else:
+            print(f"[brain] ready ({backend.provider}: {FAST_MODEL} @ {backend.config.base_url})")
+        self._history = self._memory.load_history()      # the conversation survives a restart (under 6 hours old)
+        if self._history:
+            print(f"[memory] restored the last {len(self._history) // 2} exchanges")
+        print(f"[memory] {self._memory.summary_line()}")
+
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                break
+            gen, user_text = job
+            if gen != self._gen:
+                continue                   # cancelled while waiting in the queue
+            if self._reload_backend_req:
+                self._reload_backend_req = False
+                try:
+                    new_backend = get_backend("brain", timeout_s=TIMEOUT_S)
+                    new_backend.client()
+                    backend = new_backend
+                    self._backend = backend
+                    self._last_request = float("-inf")
+                    print(f"[brain] switched backend -> {backend.config.provider}: {backend.config.label()}")
+                except Exception as exc:
+                    print(f"[brain] backend switch failed: {exc!r}")
+            self._answer(backend, gen, user_text)
+
+    def _warm_worker(self, backend) -> None:
+        """A tiny request with the real tools attached, so the connection is warm before my first turn."""
+        try:
+            t0 = time.perf_counter()
+            backend.warm_up(
+                instructions=build_instructions(include_hosted=backend.supports_web_search),
+                tools_schemas=tools.schemas_for(include_hosted=backend.supports_web_search),
+                model=MODEL,
+                effort=EFFORT,
+            )
+            self._last_request = time.monotonic()
+            print(f"[brain] warmed up in {time.perf_counter() - t0:.2f}s")
+        except Exception as exc:
+            print(f"[brain] warm-up failed ({exc!r})")
+        finally:
+            self._warming = False
+
+    def _answer(self, backend, gen: int, user_text: str) -> None:
+        if self._memory.consume_cleared() or self._clear_history_req:
+            self._clear_history_req = False
+            self._history = []             # I asked Q to forget everything or cleared chat history
+        image = self._take_image()         # a circled crop, if I circled something and then asked
+        user_content = user_text if image is None else backend.build_user_image_content(
+            user_text, IMAGE_NOTE, image, detail="high"
+        )
+        instructions = build_instructions(include_hosted=backend.supports_web_search)
+        context = build_context(self._memory.prompt_block(), hands_mode=self.hands_mode)
+        messages = self._history + [
+            {"role": "developer", "content": context},
+            {"role": "user", "content": user_content},
+        ]     # the history keeps text only; dynamic context sits right before the new user turn
+        t0 = time.perf_counter()
+        first_token = None
+        first_sentence = None
+        buffer = ""          # text received but not yet spoken
+        reply = ""           # the full reply, for the history
+        spoke = False
+
+        input_items = list(messages)       # grows during a tool turn: + the model's output + our tool results
+        ack_sent = False                   # one "ack" clip per turn, however many tools run
+        terminal = None                    # set when a silent action (the click) finished: its sound is the whole answer
+        searched_this_turn = False         # blocks silent open_url right after web_search (prompt-injection guard)
+        last_result = ""
+        sources: list[dict] = []           # links the model cited (from the structured annotations)
+        self._last_request = time.monotonic()
+
+        def _auto_ok(tool_name: str, args: dict) -> bool:
+            if not self.hands_mode:
+                return False
+            if tool_name == "new_tab_search":
+                return True                # fixed YouTube / Google / Wikipedia search URLs only
+            if tool_name == "context_action":
+                if click_element.is_dangerous_text(user_text) or click_element.is_dangerous_text(str(args.get("action", ""))):
+                    return False           # e.g. Delete / Cut / Remove always asks once (tick/cross blobs)
+                return not click_element.is_dangerous(args.get("element_id"))
+            if tool_name == "click_element":
+                if click_element.is_dangerous_text(user_text):
+                    return False           # destructive intent in my words (e.g. 'delete test.txt') always asks
+                return not click_element.is_dangerous(args.get("element_id"))
+            if tool_name == "type_text":
+                return not type_text.is_risky_target(
+                    args.get("element_id"),
+                    press_enter=bool(args.get("press_enter", False)),
+                    user_text=user_text,
+                )
+            return False
+
+        def _on_delta(delta: str) -> None:
+            nonlocal first_token, first_sentence, buffer, reply, spoke
+            now = time.perf_counter() - t0
+            if first_token is None:
+                first_token = now
+            buffer += delta
+            reply += delta
+            sentences, buffer = pop_sentences(buffer)
+            for sentence in sentences:
+                spoken = speakable(sentence)     # no links, no markdown, no citation marks
+                if not spoken:
+                    continue                     # it was only a citation: nothing to say
+                if first_sentence is None:
+                    first_sentence = now
+                    print(f"[brain] first sentence ready at {now:.2f}s")   # printed now, so the log reads in order
+                self.sentence_ready.emit(spoken)
+                spoke = True
+
+        def _on_web_search() -> None:
+            nonlocal searched_this_turn, ack_sent
+            searched_this_turn = True
+            if not ack_sent:                     # the hosted search is starting: play the ack clip
+                ack_sent = True
+                self.tool_started.emit("web_search")
+
+        prev_model = None
+        escalate_next = False
+        try:
+            for round_no in range(MAX_TOOL_ROUNDS + 1):
+                route_model, route_effort = pick_route(
+                    user_text, round_no, has_image=(image is not None), escalate=escalate_next
+                )
+                eff_tag = f" (effort={route_effort})" if route_effort else ""
+                print(f"[brain] round {round_no} -> {route_model}{eff_tag}")
+                if prev_model is not None and route_model != prev_model:
+                    # Drop prior model's encrypted reasoning items before switching models (keeps function_call/outputs intact)
+                    input_items = backend.drop_reasoning(input_items)
+                prev_model = route_model
+                stream_res = backend.stream_turn(
+                    instructions=instructions,
+                    input_items=input_items,
+                    tools_schemas=tools.schemas_for(include_hosted=backend.supports_web_search),
+                    tool_choice="auto" if round_no < MAX_TOOL_ROUNDS else "none",
+                    model=route_model,
+                    effort=route_effort,
+                    on_delta=_on_delta,
+                    on_web_search=_on_web_search,
+                    should_cancel=lambda: gen != self._gen,
+                )
+                if gen != self._gen:
+                    break                  # cancelled: do not run any tool
+                if stream_res.searched_web:
+                    searched_this_turn = True
+                sources += stream_res.sources      # the links the model cited, from the structured data
+                calls = stream_res.tool_calls
+                if not calls:
+                    break                  # no tool wanted: the reply is complete
+                # I asked for an action. Speak any half-finished sentence, tell the main thread (ack clip),
+                # run the tools, and go round again so the model can report the result in words.
+                tail = speakable(buffer)
+                if tail:
+                    self.sentence_ready.emit(tail)
+                    spoke = True
+                buffer = ""
+                if not ack_sent:
+                    ack_sent = True
+                    self.tool_started.emit(calls[0].name)
+                input_items += stream_res.replay_items
+                for call in calls:
+                    t_tool = time.perf_counter()
+                    if call.name == "open_url" and searched_this_turn:
+                        if self.confirm_fn is None:
+                            result = "Refused: will not open a link automatically after a web search. Nothing was opened."
+                        else:
+                            verdict = self.confirm_fn("open_url", {}, "open a link after a web search")
+                            result = (tools.run_tool(call.name, call.arguments, confirm=self.confirm_fn)
+                                      if verdict.approved else f"Cancelled: {verdict.reason}. Nothing was opened.")
+                    else:
+                        result = tools.run_tool(call.name, call.arguments, confirm=self.confirm_fn, auto_ok=_auto_ok)
+                        if call.name == "search_web":
+                            searched_this_turn = True
+                    print(f"[tool] {call.name}({call.arguments}) -> {result} ({time.perf_counter() - t_tool:.2f}s)")
+                    last_result = result
+                    self.tool_finished.emit(call.name, result)   # the island card shows a chip for it
+                    input_items.append(backend.format_tool_output(call.id, result))
+                    if result.startswith(("Failed", "Not installed", "Not found", "Error", "Refused")):
+                        escalate_next = True   # escalate to smart tier only when a tool actually stumbled
+                if gen != self._gen:
+                    break                  # cancelled while a tool was waiting (for example for my confirmation)
+                if all(tools.is_terminal(call.name) for call in calls):
+                    terminal = (last_result.strip().splitlines() or ["Done."])[0][:120]
+                    break                  # a silent action: no voice and no second model call, the sounds say it
+        except Exception as exc:
+            print(f"[brain] request failed: {exc!r}")
+            if gen == self._gen:
+                self.local_line.emit(FALLBACK_LINE)
+                self.reply_finished.emit()
+            return                         # failed turns are NOT added to the history
+
+        if gen != self._gen:
+            print("[brain] cancelled")
+            return
+
+        if terminal is not None:           # a silent action (the click) is finished: remember it, say nothing
+            self._history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": terminal}]
+            if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
+                dropped = self._history[:-MAX_HISTORY_MESSAGES]
+                self._history = self._history[-MAX_HISTORY_MESSAGES:]
+                self._curator.fold(dropped)
+            self._memory.save_history(self._history)
+            print(f"[brain] silent action finished in {time.perf_counter() - t0:.2f}s (no voice, no second model call)")
+            self.no_reply.emit()           # the island goes back to rest; the mic is released
+            return
+
+        tail = speakable(buffer)           # the last sentence has no whitespace after it
+        if tail:
+            if first_sentence is None:
+                first_sentence = time.perf_counter() - t0
+            self.sentence_ready.emit(tail)
+            spoke = True
+
+        total = time.perf_counter() - t0
+        if first_token is not None:
+            print(f"[brain] first token {first_token:.2f}s | first sentence "
+                  f"{first_sentence if first_sentence is not None else total:.2f}s | total {total:.2f}s")
+
+        if spoke:
+            self._history += [
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": speakable(reply)},
+            ]
+            if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
+                dropped = self._history[:-MAX_HISTORY_MESSAGES]      # the oldest messages...
+                self._history = self._history[-MAX_HISTORY_MESSAGES:]
+                self._curator.fold(dropped)                          # ...get folded into the summary
+            self._memory.save_history(self._history)
+            self._curator.note_exchange(user_text, speakable(reply))    # may contain a fact worth keeping
+            if sources:
+                unique = list({s["url"]: s for s in sources}.values())
+                for source in unique:
+                    print(f"[sources] {source['title']} -> {source['url']}")
+                self.sources_ready.emit(unique)       # main.py's HereCue holds them and queues a 'here' clip; the toast sweeps in when it plays
+            self.reply_finished.emit()
+        else:
+            self.no_reply.emit()
