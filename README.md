@@ -66,7 +66,23 @@ copy .env.example .env
 
 - **Voice (optional):** Leave `ELEVENLABS_API_KEY` blank for 100% free local **Kokoro** TTS, or add your own ElevenLabs key + voice ID alongside any local or cloud LLM.
 
-### 3. Run
+### 3. Optional: Voice Reaction Clips & Weekday Greetings
+Q works fine without pre-recorded clips — nothing is bundled in this repo, so nobody gets stuck with someone else's name or voice. If you use **ElevenLabs**, you can generate your own cached `.wav` clips once so playing them costs **0 credits** afterwards:
+
+1. Set `USER_NAME=YourName` (and `ELEVENLABS_API_KEY` + `ELEVENLABS_VOICE_ID`) in `.env`.
+2. **Short reaction clips** (`thinking`, `ack`, `done`, `oops`, `here`, `fallback`):
+   ```powershell
+   .\.venv\Scripts\python.exe make_clips.py --play
+   ```
+   Saves 24 kHz mono `.wav` files into `data/clips/` (gitignored). Edit `CLIPS` in `make_clips.py` to change the phrases; pass `--force` to regenerate all.
+3. **Daily weekday greetings** (`monday_1.wav` … `sunday_1.wav`):
+   ```powershell
+   # Drafts 7 weekday lines into data/greetings.json (uses your configured LLM — OpenAI or local Ollama/LM Studio), lets you review/edit, then records via ElevenLabs
+   .\.venv\Scripts\python.exe make_greetings.py --play
+   ```
+   Use `--text` to draft lines without recording, or edit `data/greetings.json` directly and re-run to record only changed days (no LLM call needed when all lines are already present).
+
+### 4. Run
 ```powershell
 # Direct run (shows console logs)
 .\.venv\Scripts\python.exe main.py

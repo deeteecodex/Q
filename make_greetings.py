@@ -107,9 +107,13 @@ def write_line(client, day: str, others: list[str]) -> str:
     brief = BRIEF.format(Day=day.capitalize(), hint=DAY_HINTS[day], lo=MIN_CHARS, hi=MAX_CHARS, avoid=avoid)
     best, best_problems = "", ["empty"]
     for attempt in range(1, ATTEMPTS + 1):
-        response = client.responses.create(model=MODEL, reasoning={"effort": EFFORT}, instructions=SYSTEM_PROMPT,
-                                           input=brief, store=False)
-        text = clean_line(response.output_text)
+        if hasattr(client, "complete_text"):
+            raw = client.complete_text(instructions=SYSTEM_PROMPT, prompt=brief, model=MODEL, effort=EFFORT)
+        else:
+            response = client.responses.create(model=MODEL, reasoning={"effort": EFFORT}, instructions=SYSTEM_PROMPT,
+                                               input=brief, store=False)
+            raw = response.output_text
+        text = clean_line(raw)
         found = problems(day, text)
         if not found:
             return text
@@ -179,15 +183,27 @@ def main(argv=None, client=None, voice=None, ask=input) -> None:
         redo = list(WEEKDAYS) if "all" in rest or not rest else [d for d in rest if d in WEEKDAYS]
 
     data = load()
-    if client is None:
-        from openai import OpenAI
-        client = OpenAI()
+
+    def get_client():
+        nonlocal client
+        if client is None:
+            from llm_backend import get_backend
+            backend = get_backend("brain")
+            if not backend.is_configured:
+                raise SystemExit("Configure LLM_PROVIDER in .env (OpenAI key or local Ollama/LM Studio), "
+                                 f"or edit {LINES_FILE} by hand.")
+            print(f"  (using {backend.config.label()})")
+            client = backend
+        return client
 
     def write(days: list[str]) -> None:
+        if not days:
+            return
+        active = get_client()
         for day in days:
             others = [t for d, t in data["lines"].items() if d != day and t]
             print(f"  writing {day.capitalize()} ...")
-            data["lines"][day] = write_line(client, day, others)
+            data["lines"][day] = write_line(active, day, others)
             save(data)
 
     write([d for d in WEEKDAYS if not data["lines"].get(d) or d in redo])
