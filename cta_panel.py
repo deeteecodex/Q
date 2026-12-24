@@ -347,28 +347,59 @@ class CTAPanel(QWidget):
         if not exe:
             self._set_status("yt-dlp not found on PATH", "#ff8585")
             return
+        ff_exe = shutil.which("ffmpeg")
         self._busy = True
         url = self._value
         fmt = self._fmt
         target_dir = self._download_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         out_tmpl = str(target_dir / "%(title)s.%(ext)s")
-        cmd = [exe, "-o", out_tmpl]
+        cmd = [exe, "--no-playlist", "--no-update", "--windows-filenames", "-o", out_tmpl]
+        if ff_exe:
+            cmd += ["--ffmpeg-location", str(Path(ff_exe).parent)]
         if fmt == "mp3":
             cmd += ["-x", "--audio-format", "mp3", url]
         else:
-            cmd += ["-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/best", "--merge-output-format", "mp4", url]
+            cmd += [
+                "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/best",
+                "--merge-output-format", "mp4",
+                url,
+            ]
         self._set_status(f"Downloading ({fmt.upper()}) to {_short_dir(target_dir)}...", "#5ec8f5")
 
+        def _pick_error(stderr: str, stdout: str) -> str:
+            lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+            for ln in reversed(lines):
+                if "ERROR:" in ln:
+                    return ln
+            if lines:
+                return lines[-1]
+            out_lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+            return out_lines[-1] if out_lines else "yt-dlp failed"
+
         def _worker() -> None:
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=_CREATE_NO_WINDOW)
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=600,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
                 if r.returncode == 0:
                     self._status_msg.emit(f"Saved {fmt.upper()} to {_short_dir(target_dir)}", "#7ef2a6")
                 else:
-                    msg = (r.stderr or r.stdout or "yt-dlp failed").strip().splitlines()[-1][:70]
-                    self._status_msg.emit(f"Failed: {msg}", "#ff8585")
+                    raw_err = _pick_error(r.stderr, r.stdout)
+                    print(f"[cta] yt-dlp failed (rc={r.returncode}) for {url}: {raw_err}")
+                    if r.stderr:
+                        print(f"[cta] stderr:\n{r.stderr.strip()}")
+                    self._status_msg.emit(f"Failed: {raw_err[:72]}", "#ff8585")
             except Exception as exc:
+                print(f"[cta] yt-dlp error for {url}: {exc!r}")
                 self._status_msg.emit(f"Error: {exc}", "#ff8585")
             finally:
                 self._busy = False
@@ -393,12 +424,22 @@ class CTAPanel(QWidget):
 
         def _worker() -> None:
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=_CREATE_NO_WINDOW)
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=600,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
                 if r.returncode == 0:
                     self._status_msg.emit(f"Saved {dst.name}", "#7ef2a6")
                 else:
+                    print(f"[cta] ffmpeg failed (rc={r.returncode}): {(r.stderr or '').strip()[-400:]}")
                     self._status_msg.emit("ffmpeg conversion failed", "#ff8585")
             except Exception as exc:
+                print(f"[cta] ffmpeg error: {exc!r}")
                 self._status_msg.emit(f"Error: {exc}", "#ff8585")
             finally:
                 self._busy = False

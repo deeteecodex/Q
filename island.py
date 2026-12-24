@@ -811,11 +811,17 @@ class StatusIsland(QWidget):
 
     def _open_card(self) -> None:
         self._card_open = True
-        self._linger.stop()
+        self._panel_open = False
+        self._leave_since = None
+        if not self._confirm_open and not self._hover_hold and self.state in ("idle", "paused", "dictate"):
+            self._linger.start(CARD_LINGER_MS)
+        else:
+            self._linger.stop()
         self._dirty = True
 
     def _close_card(self) -> None:
         self._linger.stop()
+        self._hover_hold = False
         if self._confirm_open:
             return                       # Q is still waiting for my yes: the card stays
         if self._card_open:
@@ -1369,8 +1375,9 @@ class StatusIsland(QWidget):
                     self._close_panel()
             if self._hover_hold:
                 self._hover_hold = False
-                if self._card_open and not self._confirm_open and self.state in ("idle", "paused", "dictate"):
-                    self._linger.start(CARD_LINGER_MS)
+            if self._card_open and not self._confirm_open and not self._linger.isActive() \
+                    and self.state in ("idle", "paused", "dictate"):
+                self._linger.start(CARD_LINGER_MS)
 
     def _poll_cursor(self) -> None:
         local = QPointF(self.mapFromGlobal(QCursor.pos()))
@@ -1889,6 +1896,69 @@ class StatusIsland(QWidget):
             p.setPen(muted)
         p.drawText(QRectF(x, y0 + 114.0, tw, 16.0), right_al, text)
 
+    @staticmethod
+    def _draw_aurora_core(p: QPainter, cx: float, cy: float, col: QColor, t: float) -> None:
+        """Modern fluid aurora core: breathing luminous orb with counter-drifting halos & harmonic pulse."""
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+
+        breath = 0.5 + 0.5 * math.sin(t * 2.6)
+        acc_rgb = theme.color("accent")
+        alt = QColor(*acc_rgb)
+        # Ensure the companion lobe always contrasts slightly against the primary thinking color
+        if abs(alt.red() - col.red()) + abs(alt.green() - col.green()) + abs(alt.blue() - col.blue()) < 60:
+            alt = QColor(min(255, col.red() + 45), max(0, col.green() - 25), min(255, col.blue() + 65))
+
+        # 1. Ambient outer breathing halo
+        halo_r = 9.0 + 2.2 * breath
+        halo = QRadialGradient(QPointF(cx, cy), halo_r)
+        halo.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(72 + 34 * breath)))
+        halo.setColorAt(0.55, QColor(alt.red(), alt.green(), alt.blue(), int(32 + 20 * breath)))
+        halo.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
+        p.setBrush(QBrush(halo))
+        p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+
+        # 2. Two counter-drifting chromatic aurora lobes (organic liquid blend)
+        a1 = t * 1.9
+        l1x, l1y = cx + math.cos(a1) * 3.1, cy + math.sin(a1 * 1.3) * 2.1
+        g1 = QRadialGradient(QPointF(l1x, l1y), 6.2)
+        g1.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), 195))
+        g1.setColorAt(0.55, QColor(col.red(), col.green(), col.blue(), 80))
+        g1.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
+        p.setBrush(QBrush(g1))
+        p.drawEllipse(QPointF(l1x, l1y), 6.2, 6.2)
+
+        a2 = -t * 1.45 + 2.1
+        l2x, l2y = cx + math.cos(a2 * 1.2) * 2.9, cy + math.sin(a2) * 2.3
+        g2 = QRadialGradient(QPointF(l2x, l2y), 5.8)
+        g2.setColorAt(0.0, QColor(alt.red(), alt.green(), alt.blue(), 185))
+        g2.setColorAt(0.55, QColor(alt.red(), alt.green(), alt.blue(), 70))
+        g2.setColorAt(1.0, QColor(alt.red(), alt.green(), alt.blue(), 0))
+        p.setBrush(QBrush(g2))
+        p.drawEllipse(QPointF(l2x, l2y), 5.8, 5.8)
+
+        # 3. Whisper-thin harmonic ripple ring
+        phase = (t * 0.72) % 1.0
+        ease = 1.0 - (1.0 - phase) ** 2.2
+        ring_r = 3.2 + 6.3 * ease
+        ring_a = int(115 * (1.0 - phase) ** 1.6)
+        if ring_a > 2:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), ring_a), 1.15))
+            p.drawEllipse(QPointF(cx, cy), ring_r, ring_r)
+            p.setPen(Qt.PenStyle.NoPen)
+
+        # 4. Crisp luminous breathing core pearl
+        core_r = 2.6 + 0.85 * breath
+        core = QRadialGradient(QPointF(cx, cy), core_r)
+        core.setColorAt(0.0, QColor(255, 255, 255, 245))
+        core.setColorAt(0.45, QColor(min(255, col.red() + 60), min(255, col.green() + 60), min(255, col.blue() + 60), 215))
+        core.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
+        p.setBrush(QBrush(core))
+        p.drawEllipse(QPointF(cx, cy), core_r, core_r)
+
+        p.restore()
+
     def _draw_content(self, p: QPainter, state: str, left: float, top: float, w: float, hd: float) -> None:
         """The header row: indicator + label. `hd` is the header height, so it stays put when the card opens."""
         col = QColor(*STATE_COLOR[state])
@@ -1902,14 +1972,7 @@ class StatusIsland(QWidget):
                 bh = 3.0 + (max_h - 3.0) * min(1.0, self._bars[i] * 1.6)
                 p.drawRoundedRect(QRectF(x0 + i * (BAR_W + BAR_GAP), cy - bh / 2, BAR_W, bh), 1.5, 1.5)
         elif state == "thinking":
-            ring = QRectF(x0, cy - 8.0, 16.0, 16.0)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 50), 2.2))
-            p.drawEllipse(ring)
-            arc = QPen(col, 2.2)
-            arc.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(arc)
-            p.drawArc(ring, int(-(self.t * 300.0 % 360.0) * 16), 100 * 16)
+            self._draw_aurora_core(p, x0 + 8.0, cy, col, self.t)
         elif state in ("idle", "paused", "confirm", "circle"):
             p.drawEllipse(QPointF(x0 + 3.0, cy), 3.0, 3.0)
 
