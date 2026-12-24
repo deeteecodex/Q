@@ -17,8 +17,9 @@ SILENT = True
 TERMINAL = False                                   # keep the loop open so Q can chain steps after opening an app
 
 # Instant built-in entries (available even before the background Start-menu scan finishes)
+_BROWSER_ALIASES = {"browser", "web browser", "internet browser"}
 _CORE_ALIASES = {
-    "brave": "brave", "google brave": "brave", "browser": "brave",
+    "brave": "brave", "google brave": "brave",
     "notepad": "notepad",
     "calculator": "calculator", "calc": "calculator",
     "settings": "settings",
@@ -152,6 +153,21 @@ def run(app: str) -> str:
         return "Refused: empty app name. Nothing was opened."
     if _is_blocked(query):
         return f"Refused: '{app}' is blocked for safety. Nothing was opened."
+
+    if query in _BROWSER_ALIASES:
+        from . import open_url
+        name, exe = open_url.find_browser()
+        if exe:
+            try:
+                subprocess.Popen([exe], close_fds=True)
+                return f"Launched {name}."
+            except OSError as exc:
+                return f"Failed: Windows could not start {name} ({exc}). Nothing was opened."
+        try:
+            os.startfile("https://")
+            return "Launched your default browser."
+        except OSError as exc:
+            return f"Failed: Windows could not start your default browser ({exc}). Nothing was opened."
 
     core_key = _CORE_ALIASES.get(query)
     if core_key is not None:
