@@ -6,6 +6,12 @@ Cloud computer-use agents stream your live desktop to remote servers. **Q doesn'
 
 ---
 
+
+
+https://github.com/user-attachments/assets/91133b8b-17f2-4aa4-a728-38a3c7a50661
+
+
+
 ## Highlights
 
 - **Local-first privacy:** No background screen recording, no desktop video streaming. Actions inspect the live Windows UIA tree (element names/types/bounds only) and only capture an in-memory screenshot when you explicitly ask.
