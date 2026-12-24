@@ -51,4 +51,8 @@ def run(title: str) -> str:
         _user32.SetForegroundWindow(hwnd)
     except Exception as exc:
         return f"Failed to focus '{full_title}': {exc}"
-    return f"Focused '{full_title}'."
+    res = f"Focused '{full_title}'."
+    from . import read_window
+    if read_window.auto_refresh:
+        return read_window.append_snapshot(res, wait_s=0.25)
+    return res

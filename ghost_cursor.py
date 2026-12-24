@@ -45,6 +45,7 @@ TRAIL_N = 8               # shorter, cleaner hairline motion streak
 RIPPLE_MAX_R = 24.0       # tight, subtle click feedback ring
 MARGIN = 70               # extra window room around the path for the shadow and the ripple
 TIMEOUT_S = 4.0           # the brain gives up waiting for a landing after this long (no press then)
+PARK_TIMEOUT_S = 25.0     # safety net: auto-fade a parked cursor if a turn never sends end_turn()
 FRAME_MS = 8              # animation timer (about 120 Hz; the display paces what you actually see)
 # --------------------------------------------------------------------------------------------------
 
@@ -69,6 +70,8 @@ def _ease_out(x: float) -> float:
 class GhostCursor(QWidget):
     _flight = Signal(float, float, object)       # brain thread -> main thread: (x, y in real pixels, _Request)
     _swipe = Signal(float, float, float, float, float, object)  # non-blocking fast glide: (x0, y0, x1, y1, dur_s, bounds_rect)
+    _turn_begin = Signal()
+    _turn_end = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -79,9 +82,12 @@ class GhostCursor(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.anchor = None                       # main.py sets island.cursor_anchor: () -> QPointF where the cursor is born
         self._accent = QColor(*theme.color("accent"))
-        self._phase = None                       # None, "fly", "land", "glide", or "out"
+        self._phase = None                       # None, "fly", "land", "park", "glide", or "out"
         self._req: _Request | None = None
         self._chained = False                    # True while a flight continues from where the cursor already is
+        self._turn_active = False                # True during an active brain turn: stay parked & auto-chain hops
+        self._last_pos: QPointF | None = None    # last landing point (logical screen coords) for seamless auto-chaining
+        self._t_park = 0.0
         self._p0 = self._pc = self._p1 = QPointF()
         self._pos = QPointF()
         self._t0 = self._t_land = self._t_out = 0.0
@@ -95,6 +101,8 @@ class GhostCursor(QWidget):
         self._timer.timeout.connect(self._tick)
         self._flight.connect(self._start)
         self._swipe.connect(self._start_swipe)
+        self._turn_begin.connect(self._on_turn_begin)
+        self._turn_end.connect(self._on_turn_end)
 
     # ---- called from the brain thread ----------------------------------------------------------
     def fly_blocking(self, x: float, y: float, start=None) -> bool:
@@ -116,9 +124,32 @@ class GhostCursor(QWidget):
             return
         self._swipe.emit(float(x0), float(y0), float(x1), float(y1), float(max(0.03, min(0.4, dur_s))), bounds_rect)
 
+    def begin_turn(self) -> None:
+        """Called when a brain turn starts: keep the cursor alive and auto-chaining between tool rounds."""
+        self._turn_begin.emit()
+
+    def end_turn(self) -> None:
+        """Called when a brain turn finishes: gracefully fade out if parked instead of staying on screen."""
+        self._turn_end.emit()
+
+    def _on_turn_begin(self) -> None:
+        self._turn_active = True
+
+    def _on_turn_end(self) -> None:
+        self._turn_active = False
+        self._last_pos = None
+        if self._phase == "park":
+            self._phase = "out"
+            self._t_out = time.perf_counter()
+            self._timer.setInterval(FRAME_MS)
+            if not self._timer.isActive():
+                self._timer.start()
+
     # ---- main thread ---------------------------------------------------------------------------
     def cancel(self) -> None:
         """Dismissed or paused: end any flight now, without a landing (the click is then not pressed)."""
+        self._turn_active = False
+        self._last_pos = None
         self._finish(landed=False)
 
     def _start_swipe(self, x0: float, y0: float, x1: float, y1: float, dur_s: float, bounds_rect=None) -> None:
@@ -173,7 +204,13 @@ class GhostCursor(QWidget):
         self.update()
 
     def _start(self, x: float, y: float, req: _Request) -> None:
-        self._finish(landed=False)               # a flight still running is abandoned
+        if self._turn_active and self._phase in ("land", "park", "out", "glide"):
+            old_req, self._req = self._req, None
+            if old_req is not None and not old_req.event.is_set():
+                old_req.landed = False
+                old_req.event.set()
+        else:
+            self._finish(landed=False)           # a flight still running is abandoned
         screen = QGuiApplication.primaryScreen()
         dpr = screen.devicePixelRatio() or 1.0
         g = screen.geometry()
@@ -183,10 +220,15 @@ class GhostCursor(QWidget):
             req.event.set()
             return
         self._req = req
-        chained = req.start is not None          # a second flight in a row: it continues from where the cursor landed
-        if chained:
+        # Auto-chain seamlessly from the last landing during an active turn (never snap back to the island!).
+        if req.start is not None:
+            chained = True
             a = QPointF(g.x() + req.start[0] / dpr, g.y() + req.start[1] / dpr)
+        elif self._turn_active and self._last_pos is not None:
+            chained = True
+            a = QPointF(self._last_pos)
         else:
+            chained = False
             a = self.anchor() if self.anchor else QPointF(g.center().x(), 30.0)
         self._chained = chained
         self._p0, self._p1 = QPointF(a), QPointF(tx, ty)
@@ -196,19 +238,30 @@ class GhostCursor(QWidget):
         else:
             self._pc = QPointF(a.x() + dx * 0.08, a.y() + dy * 0.9)     # leaves the island straight down, bends to the target
         dist = math.hypot(dx, dy)
-        self._dur = max(FLY_MIN_S, min(FLY_MAX_S, 0.45 + dist / FLY_PX_PER_S))
+        if chained:
+            self._dur = max(0.24, min(0.55, 0.16 + dist / (FLY_PX_PER_S * 1.15)))
+        else:
+            self._dur = max(FLY_MIN_S, min(FLY_MAX_S, 0.45 + dist / FLY_PX_PER_S))
         xs = (self._p0.x(), self._pc.x(), self._p1.x())
         ys = (self._p0.y(), self._pc.y(), self._p1.y())
         pad = MARGIN + int(GLOW_R * CURSOR_SCALE)
-        self.setGeometry(QRect(int(min(xs)) - pad, int(min(ys)) - pad,
-                               int(max(xs) - min(xs)) + 2 * pad, int(max(ys) - min(ys)) + 2 * pad))
+        needed = QRect(int(min(xs)) - pad, int(min(ys)) - pad,
+                       int(max(xs) - min(xs)) + 2 * pad, int(max(ys) - min(ys)) + 2 * pad)
+        if self._turn_active and self.isVisible():
+            union = self.geometry().united(needed)
+            if self.geometry() != union:
+                self.setGeometry(union)
+        else:
+            self.setGeometry(needed)
         self._trail.clear()
         self._pos = QPointF(self._p0)
         self._alpha, self._scale = (1.0, CURSOR_SCALE) if chained else (0.0, CURSOR_SCALE * 0.25)
         self._phase = "fly"
         self._t0 = time.perf_counter()
-        self.show()
-        self.raise_()
+        self._timer.setInterval(FRAME_MS)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
         self._timer.start()
 
     def _finish(self, landed: bool) -> None:
@@ -238,6 +291,7 @@ class GhostCursor(QWidget):
             if u >= 1.0:                                                  # LANDED: the real press fires right now
                 self._phase = "land"
                 self._t_land = now
+                self._last_pos = QPointF(self._p1)
                 if self._req is not None:
                     self._req.landed = True
                     self._req.event.set()
@@ -247,9 +301,24 @@ class GhostCursor(QWidget):
             self._scale = CURSOR_SCALE * (1.0 - 0.2 * k)                  # a small squash, like a press
             if self._trail:
                 self._trail.popleft()
-            if tl >= LAND_S:
+            if tl >= (0.28 if self._turn_active else LAND_S):
+                if self._turn_active:
+                    self._phase = "park"
+                    self._t_park = now
+                    self._scale = CURSOR_SCALE
+                    self._alpha = 1.0
+                    self._timer.setInterval(33)                           # calm 30 Hz pulse while waiting on LLM
+                else:
+                    self._phase = "out"
+                    self._t_out = now
+        elif self._phase == "park":
+            if (now - self._t_park) >= PARK_TIMEOUT_S or not self._turn_active:
                 self._phase = "out"
                 self._t_out = now
+                self._timer.setInterval(FRAME_MS)
+            else:
+                self._scale = CURSOR_SCALE
+                self._alpha = 1.0
         elif self._phase == "glide":
             u = min((now - self._t0) / max(self._dur, 0.01), 1.0)
             s = _ease_out(u)
@@ -292,8 +361,16 @@ class GhostCursor(QWidget):
                 p.setPen(QPen(c, 1.5 * f, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 p.drawLine(pts[i], pts[i + 1])
 
-        # 2. Single tight landing ring
-        if self._phase in ("land", "out") and self._t_land > 0.0:
+        # 2. Single tight landing ring (or subtle breathing pulse while parked between LLM rounds)
+        if self._phase == "park":
+            pulse = 0.5 + 0.5 * math.sin((time.perf_counter() - self._t_park) * 4.5)
+            c = QColor(acc)
+            c.setAlphaF(0.22 + 0.28 * pulse)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(c, 1.4))
+            r = 8.0 + 6.0 * pulse
+            p.drawEllipse(self._pos, r, r)
+        elif self._phase in ("land", "out") and self._t_land > 0.0:
             f = (time.perf_counter() - self._t_land) / 0.35
             if 0.0 < f < 1.0:
                 c = QColor(acc)

@@ -20,8 +20,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 from PySide6.QtCore import QObject, Signal
 
+import fast_path
 import tools
-from tools import _input, click_element, type_text
+from tools import _input, click_element, read_window, type_text
 from confirm import get_log
 from llm_backend import get_backend, resolve_config
 from memory import MemoryCurator, MemoryStore
@@ -42,6 +43,7 @@ TIMEOUT_S = 30.0                   # give up on a request after this long
 MAX_HISTORY_MESSAGES = 20          # remembers the last 10 exchanges (20 messages)
 MAX_TOOL_ROUNDS = 12               # normal tool loop headroom before Q must reply in words
 MAX_HANDS_TOOL_ROUNDS = 20         # extra headroom in Eyes & Hands mode for slow pages & multi-step UI tasks
+TERRA_THRESHOLD = 3                # complexity score >= this escalates from fast model (Luna) to smart model (Terra)
 WARM_AFTER_IDLE_S = 120    # pre-warm the connection when I summon Q, if the brain has been idle this many seconds
 FOLD_BATCH = 4             # this many messages over the limit and the oldest get folded into the summary
 IMAGE_TTL_S = 90           # a circled crop waits this long for my next question, then it is dropped
@@ -96,9 +98,8 @@ def display_model_label() -> str:
 
 
 _MULTI_STEP_RE = re.compile(
-    r"\b(and then|after that|then\s+\w+|also\s+\w+|if\s+(?:it|that|there)\s+(?:is|already|exists)|"
-    r"already|duplicate|compare|plan|organize|reschedule|move\s+my|edit\s+my|update\s+my|"
-    r"(?:open|click|go\s+to|switch\s+to|find|search|select|right[- ]click)\s+.+\s+and\s+)\b",
+    r"\b(and then|after that|then\s+\w+|also\s+\w+|"
+    r"(?:open|click|go\s+to|switch\s+to|find|search|select|right[- ]click|close|mark)\s+.+\s+and\s+)\b",
     re.IGNORECASE,
 )
 
@@ -106,24 +107,83 @@ _MULTI_STEP_RE = re.compile(
 _SIMPLE_SITE_SEARCH_RE = re.compile(
     r"^\s*(?:please\s+|can you\s+|could you\s+)?"
     r"(?:open|go to|switch to)\s+(?:youtube|google|wikipedia|brave|chrome|edge|my browser|the browser)\s+"
-    r"and\s+(?:just\s+)?search(?:\s+(?:for|youtube|google|wikipedia))*\s+"
+    r"and\s+(?:just\s+)?search(?:\s+(?:on|for|youtube|google|wikipedia))*\s+"
     r"(?!.*\b(?:then|and\s+(?:play|click|open|select|press|scroll|type|download|share|like|subscribe))\b)"
     r"[^,.!?]+[.!?]?\s*$",
     re.IGNORECASE,
 )
+_COMPLEX_REASONING_RE = re.compile(
+    r"\b(compare|plan|organize|reschedule|debug|analyze|analyse|prioritize|prioritise|summarize all|figure out)\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL_RE = re.compile(
+    r"\b(if\s+(?:it|that|there|not|already)|already exists?|duplicate|unless|only if|before adding|conflict)\b",
+    re.IGNORECASE,
+)
+_MUTATING_ACTION_RE = re.compile(
+    r"\b(delete|remove|close project|mark\b.*\bcomplete|send|submit|transfer|checkout|purchase|buy|update my|edit my|move my)\b",
+    re.IGNORECASE,
+)
+_ACTION_VERB_RE = re.compile(
+    r"\b(open|click|type|search|find|close|mark|delete|copy|cut|rename|move|scroll|swipe|press|book|add|create|update|send|draft|check|play|switch)\b",
+    re.IGNORECASE,
+)
+_SILENT_SINGLE_TOOLS = frozenset({
+    "click_element", "type_text", "open_app", "open_url", "new_tab_search",
+    "scroll_window", "swipe", "press_key", "focus_window",
+})
 
 
-def pick_route(user_text: str, round_no: int = 0, has_image: bool = False, escalate: bool = False) -> tuple[str, str]:
-    """Cache-friendly hybrid router: keep normal turns (including simple tool confirmation rounds
-    and one-call site searches like 'open YouTube and search for Eminem') on gpt-6-luna (medium)
-    so the prompt cache stays warm and fast. Escalate to gpt-6.1-terra (medium) only for images,
-    genuinely complex multi-step planning, or retries after a tool failure."""
-    text = user_text or ""
-    if has_image or escalate:
-        return SMART_MODEL, SMART_EFFORT
-    if _SIMPLE_SITE_SEARCH_RE.match(text):
-        return FAST_MODEL, FAST_EFFORT
+def complexity_score(
+    user_text: str,
+    *,
+    has_image: bool = False,
+    escalate: bool = False,
+    escalate_reason: str = "",
+) -> tuple[int, list[str]]:
+    """Transparent numeric complexity score used to decide Luna vs Terra (threshold = TERRA_THRESHOLD)."""
+    if has_image:
+        return 10, ["image input (+10)"]
+    if escalate:
+        return 10, [escalate_reason or "escalation (+10)"]
+    text = (user_text or "").strip()
+    if not text or _SIMPLE_SITE_SEARCH_RE.match(text):
+        return 0, ["simple"]
+    score = 0
+    reasons: list[str] = []
     if _MULTI_STEP_RE.search(text):
+        score += 2
+        reasons.append("multi-step chain +2")
+    if _COMPLEX_REASONING_RE.search(text):
+        score += 2
+        reasons.append("reasoning/planning +2")
+    if _CONDITIONAL_RE.search(text):
+        score += 1
+        reasons.append("conditional/conflict +1")
+    if _MUTATING_ACTION_RE.search(text):
+        score += 1
+        reasons.append("mutating action +1")
+    verbs = {m.group(0).lower() for m in _ACTION_VERB_RE.finditer(text)}
+    if len(verbs) >= 3:
+        score += 1
+        reasons.append(f"{len(verbs)} action verbs +1")
+    if not reasons:
+        reasons.append("simple")
+    return score, reasons
+
+
+def pick_route(
+    user_text: str,
+    round_no: int = 0,
+    has_image: bool = False,
+    escalate: bool = False,
+    escalate_reason: str = "",
+) -> tuple[str, str]:
+    """Score-based hybrid router: escalates to SMART_MODEL (Terra) only when score >= TERRA_THRESHOLD."""
+    score, _reasons = complexity_score(
+        user_text, has_image=has_image, escalate=escalate, escalate_reason=escalate_reason
+    )
+    if score >= TERRA_THRESHOLD:
         return SMART_MODEL, SMART_EFFORT
     return FAST_MODEL, FAST_EFFORT
 
@@ -210,6 +270,8 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
             "and scroll_window for mouse-wheel scrolling. "
             "When I ask you to play or solve 2048, call play_2048 once (it runs a fast local expectimax solver and "
             "refuses static pictures) — do NOT loop press_key manually. "
+            "When a LIVE WINDOW SNAPSHOT or [Updated window] element list is already included, pick element IDs "
+            "directly instead of calling read_window again on the same unchanged screen. "
             "When read_window already shows a search input box (like 'Search', 'What do you want to play?', or an "
             "unnamed ComboBox next to a Search button), call type_text directly instead of clicking the Search "
             "icon first. Do not call look_screen just because a page is still loading — read_window waits briefly "
@@ -242,6 +304,7 @@ def pop_sentences(buffer: str) -> tuple[list[str], str]:
 
 
 class BrainWorker(QObject):
+    turn_started = Signal()        # fired when a new brain turn starts (lets GhostCursor stay alive & auto-chain)
     sentence_ready = Signal(str)   # one finished sentence, ready to be spoken
     local_line = Signal(str)       # a canned line (the error apology): spoken by the free local voice
     reply_finished = Signal()      # the whole reply has been sent
@@ -420,29 +483,15 @@ class BrainWorker(QObject):
             self._clear_history_req = False
             self._history = []             # I asked Q to forget everything or cleared chat history
         image = self._take_image()         # a circled crop, if I circled something and then asked
-        user_content = user_text if image is None else backend.build_user_image_content(
-            user_text, IMAGE_NOTE, image, detail="high"
+        self.turn_started.emit()
+        base_score, _ = complexity_score(user_text, has_image=(image is not None))
+        is_simple_single = (
+            base_score < 2
+            and "?" not in user_text
+            and not re.search(r"\band\b|\bthen\b", user_text, re.IGNORECASE)
         )
-        instructions = build_instructions(include_hosted=backend.supports_web_search)
-        context = build_context(self._memory.prompt_block(), hands_mode=self.hands_mode)
-        messages = self._history + [
-            {"role": "developer", "content": context},
-            {"role": "user", "content": user_content},
-        ]     # the history keeps text only; dynamic context sits right before the new user turn
+        read_window.auto_refresh = self.hands_mode and not is_simple_single
         t0 = time.perf_counter()
-        first_token = None
-        first_sentence = None
-        buffer = ""          # text received but not yet spoken
-        reply = ""           # the full reply, for the history
-        spoke = False
-
-        input_items = list(messages)       # grows during a tool turn: + the model's output + our tool results
-        ack_sent = False                   # one "ack" clip per turn, however many tools run
-        terminal = None                    # set when a silent action (the click) finished: its sound is the whole answer
-        searched_this_turn = False         # blocks silent open_url right after web_search (prompt-injection guard)
-        last_result = ""
-        sources: list[dict] = []           # links the model cited (from the structured annotations)
-        self._last_request = time.monotonic()
 
         def _auto_ok(tool_name: str, args: dict) -> bool:
             if not self.hands_mode:
@@ -464,6 +513,77 @@ class BrainWorker(QObject):
                     user_text=user_text,
                 )
             return False
+
+        def _save_silent_history(summary: str) -> None:
+            self._history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": summary}]
+            if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
+                dropped = self._history[:-MAX_HISTORY_MESSAGES]
+                self._history = self._history[-MAX_HISTORY_MESSAGES:]
+                self._curator.fold(dropped)
+            self._memory.save_history(self._history)
+
+        # Upgrade #4: safe deterministic 0-API-call fast-paths (unambiguous single commands only).
+        # Falls straight through to the LLM if the tool fails/refuses or if the phrase is nuanced.
+        if image is None and gen == self._gen:
+            fp = fast_path.match_command(user_text)
+            if fp is not None:
+                fp_name, fp_args = fp
+                t_fp = time.perf_counter()
+                self.tool_started.emit(fp_name)
+                fp_res = tools.run_tool(fp_name, fp_args, confirm=self.confirm_fn, auto_ok=_auto_ok)
+                print(f"[fast] {fp_name}({fp_args}) -> {fp_res} ({time.perf_counter() - t_fp:.2f}s, 0 API calls)")
+                if gen != self._gen:
+                    read_window.auto_refresh = False
+                    print("[brain] cancelled")
+                    return
+                if fp_res.startswith("Cancelled"):
+                    self.tool_finished.emit(fp_name, fp_res)
+                    summary = (fp_res.strip().splitlines() or ["Cancelled."])[0][:120]
+                    _save_silent_history(summary)
+                    read_window.auto_refresh = False
+                    self.no_reply.emit()
+                    return
+                if not fp_res.startswith(("Refused", "Failed", "Error", "Not installed", "Not found")):
+                    self.tool_finished.emit(fp_name, fp_res)
+                    summary = (fp_res.strip().splitlines() or ["Done."])[0][:120]
+                    _save_silent_history(summary)
+                    read_window.auto_refresh = False
+                    self.no_reply.emit()
+                    return
+                # Seamless fallback: let the LLM handle it intelligently if the fast-path stumbled.
+                print(f"[fast] falling back to LLM ({fp_name} returned non-OK)")
+
+        # Upgrade #1: in Hands mode, pre-attach a fresh local UIA snapshot before Round 0 (saves 1 full API call).
+        context = build_context(self._memory.prompt_block(), hands_mode=self.hands_mode)
+        if self.hands_mode and image is None and read_window.listening():
+            pre_snap = read_window.snapshot_text()
+            if pre_snap:
+                context += (
+                    "\n\nLIVE WINDOW SNAPSHOT (fresh right now — pick element IDs directly; "
+                    "no need to call read_window first unless the window changes):\n" + pre_snap
+                )
+
+        user_content = user_text if image is None else backend.build_user_image_content(
+            user_text, IMAGE_NOTE, image, detail="high"
+        )
+        instructions = build_instructions(include_hosted=backend.supports_web_search)
+        messages = self._history + [
+            {"role": "developer", "content": context},
+            {"role": "user", "content": user_content},
+        ]     # the history keeps text only; dynamic context sits right before the new user turn
+        first_token = None
+        first_sentence = None
+        buffer = ""          # text received but not yet spoken
+        reply = ""           # the full reply, for the history
+        spoke = False
+
+        input_items = list(messages)       # grows during a tool turn: + the model's output + our tool results
+        ack_sent = False                   # one "ack" clip per turn, however many tools run
+        terminal = None                    # set when a silent action (the click) finished: its sound is the whole answer
+        searched_this_turn = False         # blocks silent open_url right after web_search (prompt-injection guard)
+        last_result = ""
+        sources: list[dict] = []           # links the model cited (from the structured annotations)
+        self._last_request = time.monotonic()
 
         def _on_delta(delta: str) -> None:
             nonlocal first_token, first_sentence, buffer, reply, spoke
@@ -492,15 +612,17 @@ class BrainWorker(QObject):
 
         prev_model = None
         escalate_next = False
+        escalate_reason = ""
         read_streak = 0
         max_rounds = MAX_HANDS_TOOL_ROUNDS if self.hands_mode else MAX_TOOL_ROUNDS
         try:
             for round_no in range(max_rounds + 1):
-                route_model, route_effort = pick_route(
-                    user_text, round_no, has_image=(image is not None), escalate=escalate_next
+                c_score, c_reasons = complexity_score(
+                    user_text, has_image=(image is not None), escalate=escalate_next, escalate_reason=escalate_reason
                 )
+                route_model, route_effort = (SMART_MODEL, SMART_EFFORT) if c_score >= TERRA_THRESHOLD else (FAST_MODEL, FAST_EFFORT)
                 eff_tag = f" (effort={route_effort})" if route_effort else ""
-                print(f"[brain] round {round_no} -> {route_model}{eff_tag}")
+                print(f"[route] round {round_no} score={c_score}/{TERRA_THRESHOLD} -> {route_model}{eff_tag} [{', '.join(c_reasons)}]")
                 if prev_model is not None and route_model != prev_model:
                     # Drop prior model's encrypted reasoning items before switching models (keeps function_call/outputs intact)
                     input_items = backend.drop_reasoning(input_items)
@@ -554,12 +676,15 @@ class BrainWorker(QObject):
                     input_items.append(backend.format_tool_output(call.id, result))
                     if result.startswith(("Failed", "Not installed", "Not found", "Error", "Refused")):
                         escalate_next = True   # escalate to smart tier only when a tool actually stumbled
+                        escalate_reason = f"tool error ({call.name})"
                     if call.name == "read_window":
                         read_streak += 1
                         if read_streak >= 2:
                             escalate_next = True   # repeated scans mean the fast tier is waiting/stuck
+                            escalate_reason = "repeated read_window"
                     elif call.name == "look_screen":
                         escalate_next = True
+                        escalate_reason = "look_screen escalation"
                     else:
                         read_streak = 0
                 if gen != self._gen:
@@ -567,25 +692,33 @@ class BrainWorker(QObject):
                 if all(tools.is_terminal(call.name) for call in calls):
                     terminal = (last_result.strip().splitlines() or ["Done."])[0][:120]
                     break                  # a silent action: no voice and no second model call, the sounds say it
+                # Upgrade #3: in silent Hands mode, skip the final narration LLM call for simple single-action wins
+                # (multi-step commands, questions, and errors ALWAYS stay in the LLM loop!).
+                if (
+                    self.hands_mode
+                    and is_simple_single
+                    and len(calls) == 1
+                    and calls[0].name in _SILENT_SINGLE_TOOLS
+                    and not last_result.startswith(("Refused", "Failed", "Error", "Cancelled", "Not installed", "Not found"))
+                ):
+                    terminal = (last_result.strip().splitlines() or ["Done."])[0][:120]
+                    break
         except Exception as exc:
             print(f"[brain] request failed: {exc!r}")
             if gen == self._gen:
                 self.local_line.emit(FALLBACK_LINE)
                 self.reply_finished.emit()
             return                         # failed turns are NOT added to the history
+        finally:
+            read_window.auto_refresh = False
 
         if gen != self._gen:
             print("[brain] cancelled")
             return
 
         if terminal is not None:           # a silent action (the click) is finished: remember it, say nothing
-            self._history += [{"role": "user", "content": user_text}, {"role": "assistant", "content": terminal}]
-            if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
-                dropped = self._history[:-MAX_HISTORY_MESSAGES]
-                self._history = self._history[-MAX_HISTORY_MESSAGES:]
-                self._curator.fold(dropped)
-            self._memory.save_history(self._history)
-            print(f"[brain] silent action finished in {time.perf_counter() - t0:.2f}s (no voice, no second model call)")
+            _save_silent_history(terminal)
+            print(f"[brain] silent action finished in {time.perf_counter() - t0:.2f}s (no voice, no extra model call)")
             self.no_reply.emit()           # the island goes back to rest; the mic is released
             return
 

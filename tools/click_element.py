@@ -97,4 +97,7 @@ def run(element_id: int, button: str = "left") -> str:
         if not fly(cx, cy) or not read_window.listening():
             return "Cancelled: I was interrupted before the click. Nothing was done."
     sound("click")                            # the click sound lands with the cursor (or right away without one)
-    return eyes.click(element_id, button=button)   # re-reads the element once more: a window that changed during the flight is refused
+    res = eyes.click(element_id, button=button)   # re-reads the element once more: a window that changed during the flight is refused
+    if button == "left" and read_window.auto_refresh and not res.startswith(("Refused", "Failed", "Cancelled")):
+        return read_window.append_snapshot(res, wait_s=0.35)
+    return res

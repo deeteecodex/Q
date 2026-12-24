@@ -168,4 +168,7 @@ def run(element_id: int, text: str, press_enter: bool = False) -> str:
     name = label[1] if label else f"element {element_id}"
     preview = " ".join(payload.split())
     preview = preview if len(preview) <= 40 else preview[:37] + "..."
-    return f"Typed '{preview}' into '{name}' and pressed Enter." if press_enter else f"Typed '{preview}' into '{name}'."
+    res = f"Typed '{preview}' into '{name}' and pressed Enter." if press_enter else f"Typed '{preview}' into '{name}'."
+    if press_enter and read_window.auto_refresh:
+        return read_window.append_snapshot(res, wait_s=0.35)
+    return res

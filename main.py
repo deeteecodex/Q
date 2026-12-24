@@ -301,8 +301,11 @@ def main() -> None:
                     dock_state["chimed"] = False
 
         router = _ReplyRouter(app)
+        brain.turn_started.connect(ghost.begin_turn)
         brain.sentence_ready.connect(router.on_sentence)
         brain.local_line.connect(router.on_local_line)     # canned lines are always spoken by Kokoro (silent in Hands mode)
+        brain.reply_finished.connect(ghost.end_turn)
+        brain.no_reply.connect(ghost.end_turn)
         brain.reply_finished.connect(router.on_reply_finished)
         brain.no_reply.connect(router.on_no_reply)
 
