@@ -38,8 +38,8 @@ ABILITY = "play a live 2048 game in the focused browser tab or desktop app local
 SILENT = True
 TERMINAL = False
 
-# main.py wires this to ghost.swipe_async(x0, y0, x1, y1, dur_s) — non-blocking visual glide only.
-swipe_visual: Callable[[float, float, float, float, float], None] | None = None
+# main.py wires this to ghost.swipe_async(x0, y0, x1, y1, dur_s, bounds_rect) — non-blocking visual glide only.
+swipe_visual: Callable[..., None] | None = None
 
 _MSS = getattr(mss, "MSS", None) or mss.mss
 _user32 = ctypes.windll.user32
@@ -617,14 +617,17 @@ def _send_arrow(direction: str) -> None:
     keyboard.send_keys(_KEY_TOKENS[direction], pause=0.02)
 
 
-def _cursor_glide(board_rect: tuple[int, int, int, int], direction: str, dur_s: float = 0.08) -> None:
+def _cursor_glide(board_rect: tuple[int, int, int, int], direction: str, dur_s: float = 0.095) -> None:
     if swipe_visual is None:
         return
     dx, dy = _DIR_VECS[direction]
     left, top, right, bottom = board_rect
     cx, cy = (left + right) * 0.5, (top + bottom) * 0.5
     span = min(right - left, bottom - top) * 0.28
-    swipe_visual(cx - dx * span, cy - dy * span, cx + dx * span, cy + dy * span, dur_s)
+    try:
+        swipe_visual(cx - dx * span, cy - dy * span, cx + dx * span, cy + dy * span, dur_s, board_rect)
+    except TypeError:
+        swipe_visual(cx - dx * span, cy - dy * span, cx + dx * span, cy + dy * span, dur_s)
 
 
 def run(target_tile: int = 2048, max_moves: int = 2000, visual_cursor: bool = True) -> str:
@@ -649,6 +652,19 @@ def run(target_tile: int = 2048, max_moves: int = 2000, visual_cursor: bool = Tr
     moves_done = 0
     best_tile = 0
     with _MSS() as sct:
+        # Clamp window rect to virtual monitor bounds (maximized Win11 windows report -9px shadow borders).
+        try:
+            mon = sct.monitors[1]
+            clamped = (
+                max(int(mon["left"]), int(win_rect[0])),
+                max(int(mon["top"]), int(win_rect[1])),
+                min(int(mon["left"] + mon["width"]), int(win_rect[2])),
+                min(int(mon["top"] + mon["height"]), int(win_rect[3])),
+            )
+            if clamped[2] > clamped[0] + 120 and clamped[3] > clamped[1] + 120:
+                win_rect = clamped
+        except Exception:
+            pass
         try:
             rgb = _grab_region_rgb(sct, win_rect)
         except Exception as exc:
@@ -700,6 +716,20 @@ def run(target_tile: int = 2048, max_moves: int = 2000, visual_cursor: bool = Tr
             )
 
         # Main expectimax loop (local speed; vision only runs once per brand-new unseen tile color).
+        pending_best = 0
+
+        def _confirm_best(new_board: tuple[int, ...]) -> None:
+            nonlocal best_tile, pending_best
+            cur_max = max(new_board)
+            if cur_max > best_tile:
+                if cur_max == pending_best:
+                    best_tile = cur_max
+                    pending_best = 0
+                else:
+                    pending_best = cur_max
+            else:
+                pending_best = 0
+
         stale_streak = 0
         while moves_done < cap:
             if not read_window.listening():
@@ -711,6 +741,15 @@ def run(target_tile: int = 2048, max_moves: int = 2000, visual_cursor: bool = Tr
 
             direction = choose_best_move(board)
             if direction is None:
+                # Re-read once locally after a brief settle before declaring game over (zero API cost).
+                time.sleep(0.20)
+                check_rgb = _grab_region_rgb(sct, board_rect)
+                check_board = read_cells_from_rgb(check_rgb, (0, 0, check_rgb.shape[1], check_rgb.shape[0]),
+                                                  palette=palette, allow_vision=False)
+                if check_board is not None and legal_moves(check_board):
+                    board = check_board
+                    _confirm_best(board)
+                    continue
                 return f"Game over after {moves_done} moves. Highest tile: {best_tile}."
 
             if use_cursor:
@@ -729,27 +768,36 @@ def run(target_tile: int = 2048, max_moves: int = 2000, visual_cursor: bool = Tr
                 continue
             if next_board == board:
                 stale_streak += 1
-                if stale_streak >= 4:
-                    return f"Stopped (board stopped responding / game over) after {moves_done} moves. Highest tile: {best_tile}."
-                alts = [d for d, _, _ in legal_moves(board) if d != direction]
-                if alts:
-                    alt = alts[0]
+                # Retry all other legal directions locally with a longer settle delay (zero API cost).
+                moved_alt = False
+                for alt in [d for d in DIRS if d != direction]:
+                    if not read_window.listening() or _user32.GetForegroundWindow() != start_hwnd:
+                        break
                     if use_cursor:
                         _cursor_glide(board_rect, alt, 0.08)
                     _send_arrow(alt)
-                    time.sleep(0.13)
+                    time.sleep(0.20)
                     alt_rgb = _grab_region_rgb(sct, board_rect)
                     alt_board = read_cells_from_rgb(alt_rgb, (0, 0, alt_rgb.shape[1], alt_rgb.shape[0]),
-                                                    palette=palette, allow_vision=True)
+                                                    palette=palette, allow_vision=False)
                     if alt_board is not None and alt_board != board:
                         board = alt_board
-                        best_tile = max(best_tile, max(board))
+                        _confirm_best(board)
                         moves_done += 1
                         stale_streak = 0
+                        moved_alt = True
+                        break
+                if not moved_alt and stale_streak >= 4:
+                    if not legal_moves(board):
+                        return f"Game over after {moves_done} moves. Highest tile: {best_tile}."
+                    return (
+                        f"Stopped after {moves_done} moves because the board stopped responding to arrow keys "
+                        f"(not confirmed game over; highest tile: {best_tile})."
+                    )
                 continue
 
             board = next_board
-            best_tile = max(best_tile, max(board))
+            _confirm_best(board)
             moves_done += 1
             stale_streak = 0
 

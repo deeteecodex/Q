@@ -68,7 +68,7 @@ def _ease_out(x: float) -> float:
 
 class GhostCursor(QWidget):
     _flight = Signal(float, float, object)       # brain thread -> main thread: (x, y in real pixels, _Request)
-    _swipe = Signal(float, float, float, float, float)  # non-blocking fast glide: (x0, y0, x1, y1, dur_s)
+    _swipe = Signal(float, float, float, float, float, object)  # non-blocking fast glide: (x0, y0, x1, y1, dur_s, bounds_rect)
 
     def __init__(self) -> None:
         super().__init__()
@@ -109,18 +109,19 @@ class GhostCursor(QWidget):
             return False
         return req.landed
 
-    def swipe_async(self, x0: float, y0: float, x1: float, y1: float, dur_s: float = 0.085) -> None:
-        """Non-blocking lightning-fast ghost cursor glide between two real-pixel points (e.g. game visual feedback)."""
+    def swipe_async(self, x0: float, y0: float, x1: float, y1: float, dur_s: float = 0.095, bounds_rect=None) -> None:
+        """Non-blocking lightning-fast ghost cursor glide between two real-pixel points (e.g. game visual feedback).
+        Pass `bounds_rect=(l, t, r, b)` to keep the overlay window fixed over the board (zero DWM move jitter)."""
         if not ENABLED:
             return
-        self._swipe.emit(float(x0), float(y0), float(x1), float(y1), float(max(0.03, min(0.4, dur_s))))
+        self._swipe.emit(float(x0), float(y0), float(x1), float(y1), float(max(0.03, min(0.4, dur_s))), bounds_rect)
 
     # ---- main thread ---------------------------------------------------------------------------
     def cancel(self) -> None:
         """Dismissed or paused: end any flight now, without a landing (the click is then not pressed)."""
         self._finish(landed=False)
 
-    def _start_swipe(self, x0: float, y0: float, x1: float, y1: float, dur_s: float) -> None:
+    def _start_swipe(self, x0: float, y0: float, x1: float, y1: float, dur_s: float, bounds_rect=None) -> None:
         # Never interrupt a blocking click flight that is still awaiting landing
         if self._req is not None and not self._req.event.is_set():
             return
@@ -136,11 +137,27 @@ class GhostCursor(QWidget):
         self._p1 = p1
         self._pc = QPointF((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5)
         self._dur = dur_s
+        self._t_land = 0.0                       # never flash a stale click ripple after a glide
         pad = MARGIN + int(GLOW_R * CURSOR_SCALE)
-        xs = (p0.x(), p1.x())
-        ys = (p0.y(), p1.y())
-        self.setGeometry(QRect(int(min(xs)) - pad, int(min(ys)) - pad,
-                               int(max(xs) - min(xs)) + 2 * pad, int(max(ys) - min(ys)) + 2 * pad))
+        if bounds_rect is not None:
+            bl, bt, br, bb = bounds_rect
+            target_geom = QRect(
+                int(g.x() + bl / dpr) - pad,
+                int(g.y() + bt / dpr) - pad,
+                int(math.ceil((br - bl) / dpr)) + 2 * pad,
+                int(math.ceil((bb - bt) / dpr)) + 2 * pad,
+            )
+            if self.geometry() != target_geom:
+                self.setGeometry(target_geom)
+        else:
+            needed = QRect(
+                int(min(p0.x(), p1.x())) - pad,
+                int(min(p0.y(), p1.y())) - pad,
+                int(abs(p1.x() - p0.x())) + 2 * pad,
+                int(abs(p1.y() - p0.y())) + 2 * pad,
+            )
+            if not self.isVisible() or not self.geometry().contains(needed):
+                self.setGeometry(needed)
         self._trail.clear()
         self._pos = QPointF(p0)
         self._trail.append(QPointF(p0))
@@ -148,10 +165,12 @@ class GhostCursor(QWidget):
         self._scale = CURSOR_SCALE
         self._phase = "glide"
         self._t0 = time.perf_counter()
-        self.show()
-        self.raise_()
+        if not self.isVisible():
+            self.show()
+            self.raise_()
         if not self._timer.isActive():
             self._timer.start()
+        self.update()
 
     def _start(self, x: float, y: float, req: _Request) -> None:
         self._finish(landed=False)               # a flight still running is abandoned
@@ -274,7 +293,7 @@ class GhostCursor(QWidget):
                 p.drawLine(pts[i], pts[i + 1])
 
         # 2. Single tight landing ring
-        if self._phase in ("land", "out"):
+        if self._phase in ("land", "out") and self._t_land > 0.0:
             f = (time.perf_counter() - self._t_land) / 0.35
             if 0.0 < f < 1.0:
                 c = QColor(acc)
