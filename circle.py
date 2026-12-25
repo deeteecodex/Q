@@ -49,9 +49,9 @@ RECT_RADIUS = 18              # rounded corners of the rectangle (Qt pixels)
 RECT_FILL_ALPHA = 16          # a very soft accent tint inside the rectangle
 HEAD_RADIUS = 80              # the radiant glow that follows the pen tip
 METEOR_CHUNKS = 40            # the bright core is painted in this many pieces (its color changes along the stroke)
-TIP_WIDTH = 10.0               # core width at the pen tip: the meteor's head
-TAIL_WIDTH = 0.8              # core width at the oldest end: the meteor's tail
-TAPER_POWER = 1.6             # above 1 keeps the tail slim for longer and swells it near the tip
+TIP_WIDTH = 6.0               # subtle swell at the tip instead of 10.0
+TAIL_WIDTH = 4.0              # steady lasso body instead of 0.8 hairline
+TAPER_POWER = 1.2             # gentler taper
 HALO_SCALES = ((5.0, 26), (2.6, 70))   # (halo width as a multiple of the core width, alpha)
 PAINT_MAX_POINTS = 360        # a longer stroke is thinned to this many points for painting only
 RECT_PASSES = ((14, 30), (8, 80), (2.5, 255))   # the rectangle's border: halo, halo, crisp
@@ -372,9 +372,7 @@ class CircleOverlay(QWidget):
         last = self._points[-1]
         if (p - last).manhattanLength() >= MIN_STEP_PX:
             self._points.append(p)
-            pad = int(HEAD_RADIUS + 12)
-            self.update(QRectF(min(p.x(), last.x()), min(p.y(), last.y()), abs(p.x() - last.x()),
-                               abs(p.y() - last.y())).adjusted(-pad, -pad, pad, pad).toAlignedRect())
+            self.update()     # full overlay repaint prevents clipped thinning seams on overlaps
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._state == "drawing":

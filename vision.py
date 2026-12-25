@@ -5,8 +5,12 @@ for it (never in the background). Used by tools/look_screen.py and by circle to 
 Needs: uv pip install --no-cache mss pillow
 Self-test: python vision.py   (captures the screen once, asks what is on it, prints the answer; costs a fraction of a cent)
 """
+import ctypes
+import datetime
 import io
 import time
+import uuid
+from pathlib import Path
 
 import mss
 from dotenv import load_dotenv
@@ -94,6 +98,48 @@ def crop_for_path(points, pad: int = CROP_PAD, min_size: int = CROP_MIN, max_wid
     it took earlier (circle.py takes it before the dim layer appears)."""
     img = screen or _screen_image()
     return _to_jpeg(img.crop(crop_box(points, img.size, pad, min_size)), max_width)
+
+
+def _known_folder(guid_str: str) -> Path | None:
+    """Resolve a Windows Known Folder GUID via SHGetKnownFolderPath (follows OneDrive redirects)."""
+    try:
+        guid = uuid.UUID(guid_str).bytes_le
+        buf = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(guid, 0, None, ctypes.byref(buf))
+        try:
+            if hr == 0 and buf.value:
+                return Path(buf.value)
+        finally:
+            if buf:
+                ctypes.windll.ole32.CoTaskMemFree(buf)
+    except Exception:
+        pass
+    return None
+
+
+def windows_screenshots_dir() -> Path:
+    """Return Windows' native Screenshots folder (respects OneDrive redirection)."""
+    path = _known_folder("{B7BEDE81-DF94-4682-A7D8-57A52620B86F}")
+    if path is not None:
+        return path
+    pics = _known_folder("{33E28130-4E1E-4676-835A-98395C3BC3BB}")
+    if pics is not None:
+        return pics / "Screenshots"
+    return Path.home() / "Pictures" / "Screenshots"
+
+
+def save_crop_png(img: Image.Image, folder: Path | None = None) -> Path:
+    """Save a cropped PIL image as a lossless PNG in Windows' native Screenshots folder."""
+    target_dir = Path(folder) if folder is not None else windows_screenshots_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"Screenshot {datetime.datetime.now():%Y-%m-%d %H%M%S}"
+    out = target_dir / f"{stem}.png"
+    idx = 2
+    while out.exists():
+        out = target_dir / f"{stem} ({idx}).png"
+        idx += 1
+    img.save(out, "PNG")
+    return out
 
 
 def ask(jpeg: bytes, question: str, detail: str = "low", instructions: str = None) -> str:

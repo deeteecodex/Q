@@ -33,7 +33,7 @@ def _early_silent_log() -> None:
 
 _early_silent_log()
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 import theme
@@ -138,6 +138,8 @@ def main() -> None:
     dock.on_quit = app.quit
     split_pill = SplitPill(island)         # detached companion pill for live timers & quick status
     split_pill.play_sound = sfx.play
+    circle_pill = SplitPill(island, extra_shift_fn=split_pill.active_right_extent)
+    circle_pill.play_sound = sfx.play
     lip_ctrl = PullLipController(lip, dock, island)
     def _open_dock_from_lip() -> None:
         lip.hide_now()
@@ -444,11 +446,21 @@ def main() -> None:
     # stops, so I can take over mid-conversation. Every summon starts as "listening" again.
     overlay.active_changed.connect(toast.on_active_changed)
 
+    circle_muted = [False]                 # True while Circle-to-search is open so Q does not listen
+
+    def _sync_audio_gates() -> None:
+        if circle_muted[0]:
+            mic.set_active(False)
+            vad.set_active(False)
+            return
+        on = overlay.active
+        mic.set_active(on and (island.listening or island.dictating))
+        vad.set_active(on and (island.listening or (island.dictating and not PUSH_TO_TALK)))
+
     def on_listening_changed(listening: bool) -> None:
         if not listening:
             ghost.cancel()                                     # paused mid-flight: the click is not pressed
-        mic.set_active(listening or island.dictating)          # paused = the mic and the VAD stop completely
-        vad.set_active(listening or (island.dictating and not PUSH_TO_TALK))   # hold-to-talk records by itself: no VAD while dictating
+        _sync_audio_gates()                                    # paused or circling = mic and VAD stop completely
         overlay.set_dimmed(not listening)  # ...and the glow goes quiet
         if not listening:
             if brain is not None:
@@ -464,14 +476,8 @@ def main() -> None:
     # utterance is typed into whatever text box has focus. The brain never sees those transcripts.
     def on_dictation_changed(on: bool) -> None:
         if turns is not None:
-            turns.suspended = on
-        if on:
-            mic.set_active(True)           # Q is "paused", but dictation needs the ears
-            if not PUSH_TO_TALK:
-                vad.set_active(True)       # silence-based chunks need the VAD; hold-to-talk does not
-        else:
-            mic.set_active(island.listening)   # respect Paused if I was paused before entering dictation
-            vad.set_active(island.listening)
+            turns.suspended = on or circle_muted[0]
+        _sync_audio_gates()
 
     island.dictation_changed.connect(dictation.set_active)
     island.dictation_changed.connect(on_dictation_changed)
@@ -483,36 +489,105 @@ def main() -> None:
 
     # Circle to search: the island's second button opens the drawing overlay. The island is raised above it (so it is
     # not dimmed), shows the hint in its card, and folds the hint away the moment I start drawing.
+    class _CircleSaveBridge(QObject):
+        saved = Signal(int, str)
+        failed = Signal(int, str)
+
+    circle_save_bridge = _CircleSaveBridge()
+    circle_epoch = [0]
+    circle_seq = [0]
+    pending_crop = [None]                  # (seq, lossless PIL crop) held briefly for the "Save shot" mitosis pill
+
+    def _drop_pending_crop(*_) -> None:
+        pending_crop[0] = None
+
+    def _on_crop_saved(seq: int, path_str: str) -> None:
+        print(f"[circle] saved screenshot: {path_str}")
+        sfx.play("done")
+        if seq == circle_seq[0]:
+            circle_pill.set_status_pill("Saved", "#7EF2A6", duration_s=2.2)
+
+    def _on_crop_save_failed(seq: int, err: str) -> None:
+        print(f"[circle] could not save screenshot: {err}")
+        sfx.play("error")
+        if seq == circle_seq[0]:
+            circle_pill.set_status_pill("Save failed", "#FF6161", duration_s=2.6)
+
+    circle_save_bridge.saved.connect(_on_crop_saved)
+    circle_save_bridge.failed.connect(_on_crop_save_failed)
+    circle_pill.action_dismissed.connect(_drop_pending_crop)
+
+    def _save_pending_crop() -> None:
+        item = pending_crop[0]
+        pending_crop[0] = None
+        if item is None:
+            return
+        seq, img = item
+
+        def _save_worker() -> None:
+            try:
+                out_path = vision.save_crop_png(img)
+            except Exception as exc:
+                circle_save_bridge.failed.emit(seq, repr(exc))
+                return
+            circle_save_bridge.saved.emit(seq, str(out_path))
+
+        threading.Thread(target=_save_worker, name="circle-save", daemon=True).start()
+
+    def _mute_for_circle() -> None:
+        circle_muted[0] = True
+        if turns is not None:
+            turns.suspended = True
+            turns.cancel()
+        _sync_audio_gates()
+
+    def _resume_after_circle(*_) -> None:
+        if not circle_muted[0]:
+            return
+        circle_muted[0] = False
+        if turns is not None:
+            turns.suspended = island.dictating
+        _sync_audio_gates()
+
     def start_circle() -> None:
         if not island.listening or circle.active:
             return
+        _drop_pending_crop()
+        circle_pill.dismiss()
+        _mute_for_circle()                 # stop mic/VAD & drop partial speech before the overlay opens
         circle.begin()                     # screenshot first, then the dim layer...
         island.begin_circle()              # ...then the island (raised above the overlay) shows the hint
         sfx.play("circle")                 # the sparkle when circle to search starts (not when the circle is sent)
 
-    island.circle_requested.connect(start_circle)
-    circle.drawing_started.connect(island.collapse_hint)
-    circle.cancelled.connect(island.end_circle)
-    circle.drawn.connect(island.end_circle)
-    if brain is not None:
-        # After a circle, Q does NOT describe it by itself. The crop is held in memory and rides along with my next
-        # spoken turn(s): "what does this say", "search that", "what is this" all reach the brain WITH the picture,
-        # in one call. Nothing is spent until I actually ask.
-        circle_epoch = [0]
-
-        def _bump_circle_epoch(active: bool = False) -> None:
-            if not active:
-                circle_epoch[0] += 1
+    def _bump_circle_epoch(active: bool = False) -> None:
+        if not active:
+            circle_epoch[0] += 1
+            _drop_pending_crop()
+            circle_pill.dismiss()
+            if brain is not None:
                 brain.clear_image()
 
-        def on_circle_drawn(points, shot) -> None:
-            epoch = circle_epoch[0]
+    def on_circle_drawn(points, shot) -> None:
+        # After a circle, Q does NOT describe it by itself. The crop is held in memory and rides along with my next
+        # spoken turn(s): zero API call until I ask. Alongside it, a liquid-mitosis pill offers one-click PNG save
+        # to Windows' native Screenshots folder.
+        circle_seq[0] += 1
+        seq = circle_seq[0]
+        epoch = circle_epoch[0]
+        try:
+            box = vision.crop_box(points, shot.size)
+            raw_crop = shot.crop(box)
+        except Exception as exc:
+            print(f"[circle] could not keep the crop: {exc!r}")
+            return
+        pending_crop[0] = (seq, raw_crop)
 
+        if brain is not None:
             def _crop_worker() -> None:
                 try:
-                    jpeg = vision.crop_for_path(points, screen=shot)
+                    jpeg = vision._to_jpeg(raw_crop, vision.MAX_WIDTH)
                 except Exception as exc:
-                    print(f"[circle] could not keep the crop: {exc!r}")
+                    print(f"[circle] could not encode the crop: {exc!r}")
                     return
                 if island.listening and epoch == circle_epoch[0]:
                     brain.attach_image(jpeg)
@@ -520,11 +595,26 @@ def main() -> None:
             threading.Thread(target=_crop_worker, name="circle-crop", daemon=True).start()
             island.show_notice("Circled. Ask away.")
 
-        circle.drawn.connect(on_circle_drawn)              # after island.end_circle (connected above)
-        overlay.active_changed.connect(_bump_circle_epoch)     # dismissing Q drops it
-        island.listening_changed.connect(_bump_circle_epoch)   # so does pausing it
-    overlay.active_changed.connect(lambda active: None if active else circle.cancel())     # dismissing Q closes it
-    island.listening_changed.connect(lambda on: None if on else circle.cancel())           # pausing Q closes it
+        ar, ag, ab = theme.color("accent")
+        circle_pill.start_action(
+            "Save shot",
+            _save_pending_crop,
+            timeout_s=15.0,
+            accent=f"#{ar:02x}{ag:02x}{ab:02x}",
+            icon="save",
+        )
+
+    island.circle_requested.connect(start_circle)
+    circle.drawing_started.connect(island.collapse_hint)
+    circle.cancelled.connect(island.end_circle)
+    circle.cancelled.connect(_resume_after_circle)
+    circle.drawn.connect(island.end_circle)
+    circle.drawn.connect(_resume_after_circle)
+    circle.drawn.connect(on_circle_drawn)                  # after island.end_circle (connected above)
+    overlay.active_changed.connect(_bump_circle_epoch)     # dismissing Q drops it
+    island.listening_changed.connect(_bump_circle_epoch)   # so does pausing it
+    overlay.active_changed.connect(lambda active: None if active else (circle.cancel(), _resume_after_circle()))
+    island.listening_changed.connect(lambda on: None if on else (circle.cancel(), _resume_after_circle()))
     if brain is not None:
         brain.sources_ready.connect(here.on_sources)       # the link Q found: held until the 'here' clip starts playing
         here.show_requested.connect(toast.show_sources)    # ...then the toast sweeps in, in sync with the voice
@@ -760,6 +850,7 @@ def main() -> None:
 
     app.aboutToQuit.connect(lip_ctrl.stop)
     app.aboutToQuit.connect(split_pill.close)
+    app.aboutToQuit.connect(circle_pill.close)
     app.aboutToQuit.connect(dock.close)
     app.aboutToQuit.connect(audio_watcher.stop)
     app.aboutToQuit.connect(mic.stop)

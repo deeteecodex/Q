@@ -793,6 +793,8 @@ class StatusIsland(QWidget):
             return
         if not self.listening:           # paused: Q hears nothing, so no listening / thinking / speaking looks
             return
+        if self._circle_open:            # circle overlay active: ignore any queued listening/thinking updates
+            return
         self._goto(state)
 
     def _goto(self, state: str) -> None:

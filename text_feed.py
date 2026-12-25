@@ -1547,6 +1547,141 @@ class _DraggableAppGrid(QWidget):
         if not moving:
             self._anim.stop()
 
+import re
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+
+class _PowerShellTerminal(QPlainTextEdit):
+    """Inline PowerShell widget: direct typing, busy input lock, \\r spinner overwrite, history, Ctrl+C."""
+
+    command_entered = Signal(str)
+    interrupt_requested = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._prompt_pos = 0
+        self._busy = True
+        self._history: list[str] = []
+        self._hist_idx = 0
+        self.setFont(_code_font(11))
+        self.setStyleSheet("""
+            QPlainTextEdit {
+                background-color: rgba(6, 9, 14, 198);
+                color: #e4eef6;
+                border: 1px solid rgba(94, 200, 245, 72);
+                border-radius: 12px;
+                padding: 8px 10px;
+                selection-background-color: rgba(94, 200, 245, 110);
+            }
+            QScrollBar:vertical { background: transparent; width: 6px; }
+            QScrollBar::handle:vertical { background: rgba(94,200,245,80); border-radius: 3px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+        """)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.setReadOnly(busy)
+
+    def append_output(self, text: str) -> None:
+        """Write output cleanly: strips ANSI codes and handles \\r in-place overwrites (spinners)."""
+        clean = _ANSI_RE.sub("", text).replace("\r\n", "\n")
+        cur = self.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+
+        parts = clean.split("\r")
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                # Overwrite the current line from its start (keeps spinners on a fixed axis)
+                cur.movePosition(cur.MoveOperation.StartOfBlock, cur.MoveMode.KeepAnchor)
+                cur.removeSelectedText()
+            if part:
+                cur.insertText(part)
+
+        self.setTextCursor(cur)
+        self._prompt_pos = cur.position()
+        sb = self.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def show_prompt(self, cwd: str) -> None:
+        self.append_output(f"PS {cwd}> ")
+        self.set_busy(False)
+
+    def _current_cmd(self) -> str:
+        return self.toPlainText()[self._prompt_pos:]
+
+    def _replace_cmd(self, text: str) -> None:
+        cur = self.textCursor()
+        cur.setPosition(self._prompt_pos)
+        cur.movePosition(cur.MoveOperation.End, cur.MoveMode.KeepAnchor)
+        cur.insertText(text)
+        self.setTextCursor(cur)
+
+    def keyPressEvent(self, event) -> None:
+        # Ctrl+C interrupts a running command (or copies if text is selected while idle)
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier and event.key() == Qt.Key.Key_C:
+            if self._busy:
+                self.interrupt_requested.emit()
+                event.accept()
+                return
+            if not self.textCursor().hasSelection():
+                self.append_output("^C\n")
+                self.interrupt_requested.emit()
+                event.accept()
+                return
+
+        if self._busy:
+            event.accept()
+            return
+
+        cur = self.textCursor()
+        if cur.position() < self._prompt_pos:
+            cur.movePosition(cur.MoveOperation.End)
+            self.setTextCursor(cur)
+
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cmd = self._current_cmd().strip()
+            cur.movePosition(cur.MoveOperation.End)
+            cur.insertText("\n")
+            self.setTextCursor(cur)
+            self._prompt_pos = cur.position()
+            if cmd:
+                if not self._history or self._history[-1] != cmd:
+                    self._history.append(cmd)
+                self._hist_idx = len(self._history)
+            self.set_busy(True)
+            self.command_entered.emit(cmd)
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Backspace and cur.position() <= self._prompt_pos and not cur.hasSelection():
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Left and cur.position() <= self._prompt_pos:
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Home:
+            cur.setPosition(self._prompt_pos)
+            self.setTextCursor(cur)
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Up and self._history:
+            self._hist_idx = max(0, self._hist_idx - 1)
+            self._replace_cmd(self._history[self._hist_idx])
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Down and self._history:
+            self._hist_idx = min(len(self._history), self._hist_idx + 1)
+            self._replace_cmd("" if self._hist_idx >= len(self._history) else self._history[self._hist_idx])
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
 
 # ---- Main Dropdown Dock --------------------------------------------------
 class TextFeedDock(QWidget):
@@ -2147,57 +2282,11 @@ class TextFeedDock(QWidget):
         """)
         self._dbg_stack.addWidget(self._debug_log)
 
-        # Embedded PowerShell terminal pane
-        ps_wrap = QWidget()
-        ps_wrap.setStyleSheet("background: transparent;")
-        ps_lay = QVBoxLayout(ps_wrap)
-        ps_lay.setContentsMargins(0, 0, 0, 0)
-        ps_lay.setSpacing(6)
-        self._ps_out = QPlainTextEdit()
-        self._ps_out.setReadOnly(True)
-        self._ps_out.setFont(_code_font(11))
-        self._ps_out.setStyleSheet("""
-            QPlainTextEdit {
-                background-color: rgba(6, 9, 14, 198);
-                color: #e4eef6;
-                border: 1px solid rgba(94, 200, 245, 72);
-                border-radius: 12px;
-                padding: 8px 10px;
-                selection-background-color: rgba(94, 200, 245, 110);
-            }
-            QScrollBar:vertical { background: transparent; width: 6px; }
-            QScrollBar::handle:vertical { background: rgba(94,200,245,80); border-radius: 3px; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-        """)
-        ps_lay.addWidget(self._ps_out, 1)
-
-        ps_bar = QHBoxLayout()
-        ps_bar.setSpacing(6)
-        ps_prompt = QLabel("PS>")
-        ps_prompt.setFont(_code_font(11, QFont.Weight.Bold))
-        ps_prompt.setStyleSheet("color: #5EC8F5; background: transparent;")
-        self._ps_in = QLineEdit()
-        self._ps_in.setFont(_code_font(11))
-        self._ps_in.setPlaceholderText("Run Windows PowerShell command...")
-        self._ps_in.setStyleSheet(
-            "QLineEdit { background: rgba(6,9,14,190); color: #f4f8fc; "
-            "border: 1px solid rgba(94,200,245,82); border-radius: 10px; padding: 5px 9px; }"
-        )
-        self._ps_in.returnPressed.connect(self._send_ps_cmd)
-        ps_run = QPushButton("↵")
-        ps_run.setFixedSize(30, 28)
-        ps_run.setCursor(Qt.CursorShape.PointingHandCursor)
-        ps_run.setFont(_ui_font(13, QFont.Weight.Bold))
-        ps_run.setStyleSheet(
-            "QPushButton { background: #5EC8F5; color: #08121A; border: none; border-radius: 10px; }"
-            "QPushButton:hover { background: #8AD9FA; }"
-        )
-        ps_run.clicked.connect(self._send_ps_cmd)
-        ps_bar.addWidget(ps_prompt)
-        ps_bar.addWidget(self._ps_in, 1)
-        ps_bar.addWidget(ps_run)
-        ps_lay.addLayout(ps_bar)
-        self._dbg_stack.addWidget(ps_wrap)
+        # Embedded native-style PowerShell terminal pane (no separate input bar)
+        self._ps_out = _PowerShellTerminal()
+        self._ps_out.command_entered.connect(self._send_ps_cmd)
+        self._ps_out.interrupt_requested.connect(self._interrupt_ps)
+        self._dbg_stack.addWidget(self._ps_out)
         self._ps_proc: QProcess | None = None
 
         lay.addWidget(self._dbg_stack, 1)
@@ -2209,7 +2298,7 @@ class TextFeedDock(QWidget):
         self._dbg_mode_ps.setChecked(idx == 1)
         if idx == 1:
             self._ensure_ps_running()
-            QTimer.singleShot(20, self._ps_in.setFocus)
+            QTimer.singleShot(20, self._ps_out.setFocus)
 
     def _open_powershell_pane(self) -> None:
         if self._ps_proc is not None and self._ps_proc.state() != QProcess.ProcessState.NotRunning:
@@ -2222,31 +2311,58 @@ class TextFeedDock(QWidget):
             return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        proc.setWorkingDirectory(str(Path(__file__).parent))
+        cwd = str(Path(__file__).parent)
+        proc.setWorkingDirectory(cwd)
         proc.readyReadStandardOutput.connect(self._read_ps_out)
+        proc.finished.connect(lambda code, _st: self._ps_out.appendPlainText(f"[PowerShell exited ({code})]"))
         proc.start("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", "-"])
         self._ps_proc = proc
-        self._ps_out.appendPlainText(f"[PowerShell started in {Path(__file__).parent}]")
+        self._ps_cwd = cwd
+        self._ps_buf = ""
+        self._ps_out.insertPlainText(f"[PowerShell started in {cwd}]\n")
+        proc.write(b"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\r\n")
+        proc.write(b"Write-Output ('__Q_CWD__:' + (Get-Location).Path)\r\n")
+
+    def _interrupt_ps(self) -> None:
+        if self._ps_proc is not None and self._ps_proc.state() != QProcess.ProcessState.NotRunning:
+            self._ps_proc.kill()
+            self._ps_proc.waitForFinished(500)
+        self._ps_out.append_output("\n[Interrupted — restarting PowerShell]\n")
+        self._ensure_ps_running()
 
     def _read_ps_out(self) -> None:
         if self._ps_proc is None:
             return
         chunk = bytes(self._ps_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-        if chunk:
-            self._ps_out.moveCursor(self._ps_out.textCursor().MoveOperation.End)
-            self._ps_out.insertPlainText(chunk)
-            sb = self._ps_out.verticalScrollBar()
-            sb.setValue(sb.maximum())
-
-    def _send_ps_cmd(self) -> None:
-        cmd = self._ps_in.text().strip()
-        if not cmd:
+        if not chunk:
             return
-        self._ps_in.clear()
+        buf = getattr(self, "_ps_buf", "") + chunk
+        marker = "__Q_CWD__:"
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            stripped = line.rstrip("\r")
+            if stripped.startswith(marker):
+                self._ps_cwd = stripped[len(marker):].strip()
+                self._ps_out.show_prompt(self._ps_cwd)
+            else:
+                self._ps_out.append_output(line + "\n")
+        self._ps_buf = buf
+        if self._ps_buf and not self._ps_buf.startswith(marker[:len(self._ps_buf)]):
+            self._ps_out.append_output(self._ps_buf)
+            self._ps_buf = ""
+
+    def _send_ps_cmd(self, cmd: str) -> None:
+        if not cmd:
+            self._ps_out.show_prompt(getattr(self, "_ps_cwd", str(Path(__file__).parent)))
+            return
+        if cmd.lower() in ("cls", "clear", "clear-host"):
+            self._ps_out.clear()
+            self._ps_out.show_prompt(getattr(self, "_ps_cwd", str(Path(__file__).parent)))
+            return
         self._ensure_ps_running()
-        self._ps_out.appendPlainText(f"PS> {cmd}")
         if self._ps_proc is not None:
-            self._ps_proc.write((cmd + "\n").encode("utf-8"))
+            payload = f"{cmd}\r\nWrite-Output ('__Q_CWD__:' + (Get-Location).Path)\r\n"
+            self._ps_proc.write(payload.encode("utf-8"))
 
     def _build_config_page(self) -> QWidget:
         box = QWidget()
@@ -2598,14 +2714,15 @@ class TextFeedDock(QWidget):
                 self._log_timer.start()
         else:
             self._log_timer.stop()
-        if idx == 2:
-            self._composer.hide()
-            self._attach_row.hide()
-            self._refresh_config_info()
-        else:
+        if idx == 0:
             self._composer.show()
             if self._attached_jpeg is not None:
                 self._attach_row.show()
+        else:
+            self._composer.hide()
+            self._attach_row.hide()
+            if idx == 2:
+                self._refresh_config_info()
 
     def _set_page(self, idx: int) -> None:
         if self._tab_fade_anim is not None:

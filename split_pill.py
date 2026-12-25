@@ -163,8 +163,14 @@ class SplitPill(QWidget):
     """Detached companion pill born via bouncy liquid mitosis from StatusIsland."""
 
     timer_finished = Signal(str)
+    action_dismissed = Signal()
 
-    def __init__(self, island: QWidget | None = None, parent=None) -> None:
+    def __init__(
+        self,
+        island: QWidget | None = None,
+        parent=None,
+        extra_shift_fn: Callable[[], float] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("SplitPillWindow")
         self.setWindowFlags(
@@ -177,15 +183,23 @@ class SplitPill(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._island = island
+        self._extra_shift_fn = extra_shift_fn
+        self._extra_shift = 0.0
         self.play_sound: Callable[..., None] = lambda name, gain=1.0, delay=0.0: None
 
-        self._mode = "hidden"      # "hidden" | "timer" | "done" | "status"
+        self._mode = "hidden"      # "hidden" | "timer" | "done" | "status" | "action"
         self._total_s = 0.0
         self._remaining_s = 0.0
         self._paused = False
         self._label = ""
         self._status_text = ""
         self._status_accent = QColor("#7EF2A6")
+        self._status_deadline = 0.0
+        self._action_label = ""
+        self._action_cb: Callable[[], None] | None = None
+        self._action_accent = QColor("#5EC8F5")
+        self._action_deadline = 0.0
+        self._action_icon = "save"
         self._deadline = 0.0
         self._done_at = 0.0
         self._reminded = False
@@ -230,6 +244,7 @@ class SplitPill(QWidget):
 
         self._btn_pause_rect = QRectF()
         self._btn_close_rect = QRectF()
+        self._btn_action_close_rect = QRectF()
 
         # Tall enough from y=0 downward for Welcome 50px + shadow + done halos + bounce
         self.resize(340, 120)
@@ -264,18 +279,53 @@ class SplitPill(QWidget):
         self.update()
         return self._paused
 
-    def set_status_pill(self, text: str, accent: str = "#7EF2A6") -> None:
+    def set_status_pill(self, text: str, accent: str = "#7EF2A6", duration_s: float | None = None) -> None:
         if not text:
             self.dismiss()
             return
         self._mode = "status"
         self._status_text = text[:20]
         self._status_accent = QColor(accent)
+        self._status_deadline = time.monotonic() + float(duration_s) if duration_s else 0.0
+        self._action_cb = None
+        self._action_deadline = 0.0
         self._trigger_birth()
+
+    def start_action(
+        self,
+        label: str,
+        on_click: Callable[[], None],
+        *,
+        timeout_s: float = 15.0,
+        accent: str = "#5EC8F5",
+        icon: str = "save",
+    ) -> None:
+        """Bud a clickable one-shot action pill via the exact same liquid mitosis animation."""
+        self._mode = "action"
+        self._action_label = (label or "Save").strip()[:22]
+        self._action_cb = on_click
+        self._action_accent = QColor(accent)
+        self._action_icon = icon
+        self._action_deadline = time.monotonic() + float(timeout_s) if timeout_s > 0 else 0.0
+        self._status_deadline = 0.0
+        self._btn_action_close_rect = QRectF()
+        self._trigger_birth()
+
+    def active_right_extent(self) -> float:
+        """Horizontal offset past StatusIsland's right edge while this pill is visible (0 when hidden)."""
+        if self._phase in ("hidden", "merging"):
+            return 0.0
+        return max(0.0, self._offset_x + self._cur_w)
 
     def dismiss(self) -> None:
         if self._phase in ("hidden", "merging"):
             return
+        was_action = self._mode == "action"
+        self._action_cb = None
+        self._action_deadline = 0.0
+        self._status_deadline = 0.0
+        if was_action:
+            self.action_dismissed.emit()
         _, _, _, w_blend, _ = self._island_metrics()
         self._anim_mode = "welcome" if w_blend >= 0.5 else "normal"
         self._phase = "merging"
@@ -319,12 +369,16 @@ class SplitPill(QWidget):
         return float(geo.x() + geo.width() * 0.5 + 140.0), float(geo.y() + TOP_MARGIN_PX + 25.0), 50.0, 1.0, 0.0
 
     def _set_island_pull(self, pull: float) -> None:
+        if self._extra_shift >= 4.0:
+            return
         if self._island is not None and hasattr(self._island, "set_mitosis_pull"):
             self._island.set_mitosis_pull(pull)
 
     def _reposition(self) -> tuple[float, float, float]:
         right_edge, anchor_cy, target_h, w_blend, confirm_shift = self._island_metrics()
-        win_x = int(round(right_edge + confirm_shift - OVERLAP_X))
+        extra_shift = float(self._extra_shift_fn()) if self._extra_shift_fn is not None else 0.0
+        self._extra_shift = extra_shift
+        win_x = int(round(right_edge + confirm_shift + extra_shift - OVERLAP_X))
         # Anchor window top to island.y() (screen top) so win_y is NEVER clamped!
         if self._island is not None and self._island.isVisible():
             win_y = int(self._island.y())
@@ -391,6 +445,18 @@ class SplitPill(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         pos = event.position()
+        if self._mode == "action":
+            if self._hover_t > 0.35 and self._btn_action_close_rect.contains(pos):
+                self.dismiss()
+                return
+            cb = self._action_cb
+            self._action_cb = None
+            self._action_deadline = 0.0
+            if cb is not None:
+                self._jelly_v += -42.0
+                self.update()
+                cb()
+            return
         if self._mode in ("done", "status"):
             self.dismiss()
             return
@@ -446,6 +512,12 @@ class SplitPill(QWidget):
                 self._reminded = True
                 self.play_sound("timer_done", gain=0.78)
             if elapsed_done > 20.0:
+                self.dismiss()
+        elif self._mode == "action":
+            if self._action_deadline > 0.0 and now >= self._action_deadline:
+                self.dismiss()
+        elif self._mode == "status":
+            if self._status_deadline > 0.0 and now >= self._status_deadline:
                 self.dismiss()
 
         target_h, w_blend, c_shift = self._reposition()
@@ -537,7 +609,7 @@ class SplitPill(QWidget):
 
         self._set_island_pull(self._pull_x if abs(self._pull_x) > 0.005 else 0.0)
 
-        target_ht = 1.0 if self._hovered and self._mode == "timer" and self._phase == "settled" else 0.0
+        target_ht = 1.0 if self._hovered and self._mode in ("timer", "action") and self._phase == "settled" else 0.0
         self._hover_t += (target_ht - self._hover_t) * min(1.0, dt * 11.0)
 
         target_w = self._compute_target_width()
@@ -549,6 +621,9 @@ class SplitPill(QWidget):
         if self._mode == "status":
             sfm = QFontMetrics(crisp_font(UI_FONT, 12, QFont.Weight.Medium))
             return max(94.0, sfm.horizontalAdvance(self._status_text) + 42.0)
+        if self._mode == "action":
+            afm = QFontMetrics(crisp_font(UI_FONT, 12, QFont.Weight.DemiBold))
+            return max(108.0, 34.0 + afm.horizontalAdvance(self._action_label) + 18.0 + 28.0 * self._hover_t)
         t_txt = fmt_remaining(self._remaining_s)
         base = max(106.0, 48.0 + fm.horizontalAdvance(t_txt) + 18.0)
         return base + 58.0 * self._hover_t
@@ -648,6 +723,9 @@ class SplitPill(QWidget):
         elif self._mode == "status":
             accent = QColor(self._status_accent)
             tint, tint_mix = (sr, sg, sb), 0.0
+        elif self._mode == "action":
+            accent = QColor(self._action_accent)
+            tint, tint_mix = (accent.red(), accent.green(), accent.blue()), 0.10 + 0.08 * self._hover_t
         else:
             accent = QColor("#5EC8F5")
             tint, tint_mix = (sr, sg, sb), 0.0
@@ -788,6 +866,45 @@ class SplitPill(QWidget):
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                 self._status_text,
             )
+            return
+
+        if self._mode == "action":
+            # Crisp vector download-to-tray icon (matches Snipping Tool save semantics)
+            ic_cx = pill_rect.left() + 20.0
+            pen_c = QColor(accent.red(), accent.green(), accent.blue(), int(245 * text_alpha))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(pen_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            # Down arrow
+            p.drawLine(QPointF(ic_cx, cy - 5.5), QPointF(ic_cx, cy + 2.0))
+            p.drawLine(QPointF(ic_cx - 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
+            p.drawLine(QPointF(ic_cx + 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
+            # Tray base
+            p.drawLine(QPointF(ic_cx - 5.0, cy + 3.0), QPointF(ic_cx - 5.0, cy + 5.5))
+            p.drawLine(QPointF(ic_cx - 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 5.5))
+            p.drawLine(QPointF(ic_cx + 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 3.0))
+
+            p.setFont(crisp_font(UI_FONT, 12, QFont.Weight.DemiBold))
+            p.setPen(QColor(246, 249, 252, int(255 * text_alpha)))
+            right_pad = 16.0 + 28.0 * self._hover_t
+            p.drawText(
+                QRectF(pill_rect.left() + 34.0, pill_rect.top(), max(20.0, pill_rect.width() - 34.0 - right_pad), h),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                self._action_label,
+            )
+
+            if self._hover_t > 0.08:
+                ba = int(255 * self._hover_t * text_alpha)
+                btn_d = min(21.0, h - 12.0)
+                btn_y = cy - btn_d * 0.5
+                close_x = pill_rect.right() - btn_d - 7.0
+                self._btn_action_close_rect = QRectF(close_x, btn_y, btn_d, btn_d)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(255, 255, 255, int(28 * self._hover_t)))
+                p.drawEllipse(self._btn_action_close_rect)
+                p.setPen(QPen(QColor(235, 240, 245, ba), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                m = btn_d * 0.33
+                p.drawLine(QPointF(close_x + m, btn_y + m), QPointF(close_x + btn_d - m, btn_y + btn_d - m))
+                p.drawLine(QPointF(close_x + btn_d - m, btn_y + m), QPointF(close_x + m, btn_y + btn_d - m))
             return
 
         ring_r = min(11.5, max(8.2, h * 0.24))
