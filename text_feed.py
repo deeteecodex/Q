@@ -2306,6 +2306,13 @@ class TextFeedDock(QWidget):
             return
         self._switch_debug_mode(1)
 
+    def _on_ps_finished(self, code: int, _st=None) -> None:
+        try:
+            if self._ps_out is not None:
+                self._ps_out.appendPlainText(f"[PowerShell exited ({code})]")
+        except RuntimeError:
+            pass
+
     def _ensure_ps_running(self) -> None:
         if self._ps_proc is not None and self._ps_proc.state() != QProcess.ProcessState.NotRunning:
             return
@@ -2314,7 +2321,7 @@ class TextFeedDock(QWidget):
         cwd = str(Path(__file__).parent)
         proc.setWorkingDirectory(cwd)
         proc.readyReadStandardOutput.connect(self._read_ps_out)
-        proc.finished.connect(lambda code, _st: self._ps_out.appendPlainText(f"[PowerShell exited ({code})]"))
+        proc.finished.connect(self._on_ps_finished)
         proc.start("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", "-"])
         self._ps_proc = proc
         self._ps_cwd = cwd
@@ -2801,6 +2808,10 @@ class TextFeedDock(QWidget):
     def _clear_debug(self) -> None:
         if self._dbg_stack.currentIndex() == 1:
             self._ps_out.clear()
+            self._ps_out._prompt_pos = 0
+            if self._ps_proc is not None and self._ps_proc.state() != QProcess.ProcessState.NotRunning:
+                self._ps_out.show_prompt(getattr(self, "_ps_cwd", str(Path(__file__).parent)))
+            self._ps_out.setFocus()
             return
         if self._log_tee is not None:
             self._log_tee.clear()

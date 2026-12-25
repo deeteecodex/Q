@@ -446,14 +446,20 @@ def main() -> None:
     # stops, so I can take over mid-conversation. Every summon starts as "listening" again.
     overlay.active_changed.connect(toast.on_active_changed)
 
+    overlay_active = [False]
     circle_muted = [False]                 # True while Circle-to-search is open so Q does not listen
+
+    def _track_overlay_active(active: bool) -> None:
+        overlay_active[0] = bool(active)
+
+    overlay.active_changed.connect(_track_overlay_active)
 
     def _sync_audio_gates() -> None:
         if circle_muted[0]:
             mic.set_active(False)
             vad.set_active(False)
             return
-        on = overlay.active
+        on = overlay_active[0]
         mic.set_active(on and (island.listening or island.dictating))
         vad.set_active(on and (island.listening or (island.dictating and not PUSH_TO_TALK)))
 

@@ -268,14 +268,18 @@ class GpuAuroraOverlay(QObject):
         return 0, h - s, 1, 0
 
     def _update_bubbles(self, dt: float, now: float) -> None:
-        self._spawn_acc += (2.0 + 22.0 * self.level) * self.presence * dt     # louder -> more bubbles
+        if self.level <= 0.06:
+            self._spawn_acc = 0.0
+            return
+        self._spawn_acc += 22.0 * self.level * self.presence * dt     # louder -> more bubbles
         while self._spawn_acc >= 1.0:
             self._spawn_acc -= 1.0
             slot = next((i for i, until in enumerate(self._busy) if until <= now), None)
             if slot is None:
                 break                                                       # all slots in use (MAX_BUBBLES)
-            w, h = self._view.width(), self._view.height()
-            x, y, nx, ny = self._perimeter_point(random.uniform(0, 2 * (w + h)))
+            w = self._view.width()
+            x = random.triangular(w * 0.12, w * 0.88, w * 0.5)
+            y, nx, ny = 0.0, 0.0, 1.0
             speed = random.uniform(25, 70)                                  # px/s inward
             drift = random.uniform(-20, 20)                                 # px/s sideways
             depth = THICKNESS * random.uniform(0.2, 1.0)

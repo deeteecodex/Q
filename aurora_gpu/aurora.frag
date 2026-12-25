@@ -31,28 +31,27 @@ vec3 ramp(float t) {            // red -> black -> white -> black -> red, like t
 }
 
 void main() {
-    vec2 p = qt_TexCoord0 * resolution;
-    float w = resolution.x;
-    float h = resolution.y;
-    float dx = min(p.x, w - p.x);
-    float dy = min(p.y, h - p.y);
-    float d = min(dx, dy);                      // distance to the nearest screen edge
-    float s;                                    // distance along the screen edge (top -> right -> bottom -> left)
-    if (dx < dy) s = (p.x < w * 0.5) ? (2.0 * w + h + (h - p.y)) : (w + p.y);
-    else         s = (p.y < h * 0.5) ? p.x : (w + h + (w - p.x));
+    vec2 uv = qt_TexCoord0;
+    vec2 p = uv * resolution;
+    float d = p.y;                              // top-edge skylight only (y = 0)
+    float s = p.x;                              // distance along the top edge
+
+    // horizontal bell curve: tapers smoothly to 0 well before the left and right bezels
+    float horiz = smoothstep(0.02, 0.28, uv.x) * (1.0 - smoothstep(0.72, 0.98, uv.x));
+    float effThick = thick * (0.15 + 0.85 * horiz);
 
     float k = 2.0 * PI / wavelen;
     float wave = 0.65 * sin(k * s + phase * 2.0) + 0.35 * sin(2.3 * k * s - phase * 2.9);
     float shake = level * 2.0 * sin(0.11 * s + time * 20.0);
-    float base = thick * (0.6 + 0.9 * level);   // louder -> thicker
-    float amp = thick * (0.25 + 0.9 * level);   // louder -> taller waves
+    float base = effThick * (0.6 + 0.9 * level);   // louder -> thicker
+    float amp = effThick * (0.25 + 0.9 * level);   // louder -> taller waves
     float depth = max(0.0, (base + amp * wave + shake) * presence);
 
     // three layers: two wide faint glows under a solid core, each with a 1 px soft edge
     float a1 = clamp(depth * 2.4 - d + 0.5, 0.0, 1.0) * 0.10;
     float a2 = clamp(depth * 1.7 - d + 0.5, 0.0, 1.0) * 0.18;
     float a3 = clamp(depth * 1.0 - d + 0.5, 0.0, 1.0) * 0.95;
-    float a = (1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3)) * presence;
+    float a = (1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3)) * presence * horiz;
 
     vec2 c = p - 0.5 * resolution;
     float ang = atan(-c.y, c.x);                // counter-clockwise from 3 o'clock, like QConicalGradient

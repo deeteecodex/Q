@@ -275,6 +275,8 @@ class StatusIsland(QWidget):
         self._banner_active = False
         self._cutout_r = 0.0             # current smoothed cutout radius (px)
         self._cutout_pos = QPointF(WIN_W / 2.0, TOP_MARGIN_PX + WELCOME_H / 2.0)
+        self._cutout_vel = QPointF(0.0, 0.0)   # smoothed cursor velocity for liquid stretch
+        self._cutout_angle = 0.0               # swipe direction (degrees)
         self._w_particles: list[list] = []   # [hx, hy, x, y, size, is_accent]
         self._w_seed_size = (0.0, 0.0)
         self._welcome_buf: QImage | None = None
@@ -1092,15 +1094,25 @@ class StatusIsland(QWidget):
             local = QPointF(self.mapFromGlobal(QCursor.pos()))
             inside = QRectF(left - 10.0, top - 10.0, w + 20.0, h + 20.0).contains(local)
             if inside:
+                vx = (local.x() - self._cutout_pos.x()) / max(0.004, dt)
+                vy = (local.y() - self._cutout_pos.y()) / max(0.004, dt)
+                self._cutout_vel = QPointF(
+                    self._cutout_vel.x() + (vx - self._cutout_vel.x()) * min(1.0, 14.0 * dt),
+                    self._cutout_vel.y() + (vy - self._cutout_vel.y()) * min(1.0, 14.0 * dt),
+                )
+                if math.hypot(self._cutout_vel.x(), self._cutout_vel.y()) > 25.0:
+                    self._cutout_angle = math.degrees(math.atan2(self._cutout_vel.y(), self._cutout_vel.x()))
                 self._cutout_pos = local
                 target_r = float(self.repel_radius)
             else:
+                self._cutout_vel = QPointF(self._cutout_vel.x() * max(0.0, 1.0 - 12.0 * dt),
+                                           self._cutout_vel.y() * max(0.0, 1.0 - 12.0 * dt))
                 target_r = 0.0
             lerp_k = min(1.0, float(self.return_speed) * dt)
             new_r = self._cutout_r + (target_r - self._cutout_r) * lerp_k
             if abs(new_r - target_r) < 0.08:
                 new_r = target_r
-            if new_r != self._cutout_r:
+            if new_r != self._cutout_r or math.hypot(self._cutout_vel.x(), self._cutout_vel.y()) > 10.0:
                 self._cutout_r = new_r
                 welcome_moving = True
             pcx, pcy = left + w * 0.5, top + h * 0.5
@@ -1116,9 +1128,11 @@ class StatusIsland(QWidget):
                         if dist < 0.5:
                             ang = math.atan2(hy, hx)
                             dx, dy, dist = math.cos(ang), math.sin(ang), 1.0
+                        nx_d, ny_d = dx / dist, dy / dist
                         push = (repel_bound - dist) * 0.85 + 6.0
-                        tx = hx + (dx / dist) * push
-                        ty = hy + (dy / dist) * push
+                        swirl = push * 0.45    # tangential vortex component
+                        tx = hx + nx_d * push - ny_d * swirl
+                        ty = hy + ny_d * push + nx_d * swirl
                 nx = px + (tx - px) * lerp_k
                 ny = py + (ty - py) * lerp_k
                 if abs(nx - tx) < 0.08:
@@ -1130,6 +1144,8 @@ class StatusIsland(QWidget):
                     welcome_moving = True
         elif self._cutout_r > 0.0:
             self._cutout_r = 0.0
+            self._cutout_vel = QPointF(0.0, 0.0)
+
 
         # Hold-to-toggle Eyes & Hands: subtle Y-axis vibration ramp while holding
         if self._hold_active and not self._hold_fired:
@@ -1600,17 +1616,20 @@ class StatusIsland(QWidget):
         bp.setBrush(QBrush(body_grad))
         bp.drawRect(glass_r)
 
-        # 2. Slowly drifting subsurface caustics (accent + cool light pockets inside the glass)
+        # 2. Subsurface caustics (drift at rest, lock onto cursor light on hover)
         drift = math.sin(self.t * 0.45)
         drift2 = math.cos(self.t * 0.35)
-        c1 = QPointF(glass_r.center().x() + drift * w * 0.28, glass_r.top() + h * 0.28)
+        idle_c1 = QPointF(glass_r.center().x() + drift * w * 0.28, glass_r.top() + h * 0.28)
+        cur_c1 = QPointF(self._cutout_pos.x() - ox, self._cutout_pos.y() - oy)
+        c1 = QPointF(idle_c1.x() + (cur_c1.x() - idle_c1.x()) * hole_frac,
+                     idle_c1.y() + (cur_c1.y() - idle_c1.y()) * hole_frac)
+
         g1 = QRadialGradient(c1, w * 0.45)
         g1.setColorAt(0.0, QColor(ar, ag, ab, 30))
         g1.setColorAt(0.6, QColor(ar, ag, ab, 8))
         g1.setColorAt(1.0, QColor(ar, ag, ab, 0))
         bp.setBrush(QBrush(g1))
         bp.drawRect(glass_r)
-
         c2 = QPointF(glass_r.center().x() - drift2 * w * 0.26, glass_r.bottom() - h * 0.18)
         g2 = QRadialGradient(c2, w * 0.42)
         g2.setColorAt(0.0, QColor(255, 255, 255, 26))
@@ -1716,31 +1735,54 @@ class StatusIsland(QWidget):
         bp.setPen(QPen(QBrush(glint), 1.2))
         bp.drawRoundedRect(glass_r, r, r)
 
-        # 6. Refractive meniscus ring around the cutout + real transparent DestinationOut hole
+        # 6. Velocity-stretched chromatic meniscus + DestinationOut liquid wake
         if self._cutout_r > 0.5:
             hole_c = QPointF(self._cutout_pos.x() - ox, self._cutout_pos.y() - oy)
+            speed = math.hypot(self._cutout_vel.x(), self._cutout_vel.y())
+            sx = 1.0 + min(0.42, speed / 950.0)    # stretch along swipe vector
+            sy = 1.0 / math.sqrt(sx)               # conserve area like real liquid
 
             bp.save()
             bp.setClipPath(glass_path)
-            meniscus_r = self._cutout_r * 1.14
-            m_grad = QRadialGradient(hole_c, meniscus_r)
-            m_grad.setColorAt(0.68, QColor(255, 255, 255, 0))
-            m_grad.setColorAt(0.84, QColor(255, 255, 255, 62))
-            m_grad.setColorAt(0.93, QColor(ar, ag, ab, 36))
-            m_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            bp.translate(hole_c)
+            bp.rotate(self._cutout_angle)
+            bp.scale(sx, sy)
             bp.setPen(Qt.PenStyle.NoPen)
+
+            meniscus_r = self._cutout_r * 1.15
+            # Subtle red / cyan chromatic aberration fringe on the liquid rim
+            for dx_c, col_c in ((-1.6, QColor(255, 70, 90, 42)), (1.6, QColor(70, 225, 255, 42))):
+                cg = QRadialGradient(QPointF(dx_c, 0.0), meniscus_r)
+                cg.setColorAt(0.76, QColor(col_c.red(), col_c.green(), col_c.blue(), 0))
+                cg.setColorAt(0.88, col_c)
+                cg.setColorAt(1.0, QColor(col_c.red(), col_c.green(), col_c.blue(), 0))
+                bp.setBrush(QBrush(cg))
+                bp.drawEllipse(QPointF(dx_c, 0.0), meniscus_r, meniscus_r)
+
+            # Main refractive meniscus
+            m_grad = QRadialGradient(QPointF(0.0, 0.0), meniscus_r)
+            m_grad.setColorAt(0.68, QColor(255, 255, 255, 0))
+            m_grad.setColorAt(0.84, QColor(255, 255, 255, 66))
+            m_grad.setColorAt(0.93, QColor(ar, ag, ab, 38))
+            m_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
             bp.setBrush(QBrush(m_grad))
-            bp.drawEllipse(hole_c, meniscus_r, meniscus_r)
+            bp.drawEllipse(QPointF(0.0, 0.0), meniscus_r, meniscus_r)
             bp.restore()
 
-            grad = QRadialGradient(hole_c, self._cutout_r)
+            # Stretched DestinationOut hole
+            bp.save()
+            bp.translate(hole_c)
+            bp.rotate(self._cutout_angle)
+            bp.scale(sx, sy)
+            grad = QRadialGradient(QPointF(0.0, 0.0), self._cutout_r)
             grad.setColorAt(0.0, QColor(0, 0, 0, 255))
             grad.setColorAt(0.45, QColor(0, 0, 0, 220))
             grad.setColorAt(1.0, QColor(0, 0, 0, 0))
             bp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
             bp.setPen(Qt.PenStyle.NoPen)
             bp.setBrush(QBrush(grad))
-            bp.drawEllipse(hole_c, self._cutout_r, self._cutout_r)
+            bp.drawEllipse(QPointF(0.0, 0.0), self._cutout_r, self._cutout_r)
+            bp.restore()
         bp.end()
 
         # Stamp the perforated pill buffer onto the widget
