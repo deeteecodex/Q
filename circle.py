@@ -59,6 +59,11 @@ MIN_STEP_PX = 2.0             # a point is only kept if the mouse moved this far
 MAX_POINTS = 2000             # safety cap while drawing
 SEND_POINTS = 300             # the path is thinned to about this many points before it leaves this file
 IDLE_TIMEOUT_MS = 20000       # nothing drawn for this long -> cancel
+ADJUST_DIM_RATIO = 0.62       # softer dim around the live resizable box so edges pop without feeling heavy
+ADJUST_DIM_S = 0.28           # ease time from full dim down to soft adjust dim
+HANDLE_HIT_PX = 12.0          # grab zone radius around box edges/corners (Qt pixels)
+MIN_BOX_QT = 14.0             # smallest resizable box width/height (Qt pixels)
+OUTSIDE_DRAG_PX = 6.0         # dragging outside the box past this starts a fresh loop; plain click closes
 HINT = "Circle what you want to ask about   \u00b7   Esc to cancel"
 
 
@@ -225,28 +230,38 @@ def _to_rect_edge(center: QPointF, p: QPointF, rect: QRectF) -> QPointF:
 
 
 class CircleOverlay(QWidget):
-    drawn = Signal(object, object)      # (points in real screen pixels, PIL screenshot from before the dim layer)
+    drawn = Signal(object, object)          # (points in real screen pixels, PIL screenshot from before the dim layer)
+    box_updated = Signal(object, object)    # (box=(l,t,r,b) in real screen pixels, PIL screenshot) on initial draw & every resize/move
+    interaction_changed = Signal(bool)      # True while actively drawing/dragging; False when box is settled & ready for voice
+    closed = Signal(bool)                   # True = dismissed keeping crop (speak/click outside/Save), False = cancelled
     cancelled = Signal()
-    drawing_started = Signal()          # I pressed the mouse button: the island folds its hint away
+    drawing_started = Signal()              # I pressed the mouse button: the island folds its hint away
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self._state = "hidden"          # hidden / idle / drawing / morph / out
+        self._state = "hidden"          # hidden / idle / drawing / morph / adjust / adjust_drag / outside_press / out
         self._points: list[QPointF] = []
         self._shot = None
         self._sx = self._sy = 1.0
         self._t0 = 0.0                  # when begin() ran
         self._press_t = None            # when I pressed the button
         self._morph_t0 = 0.0
+        self._adjust_t0 = 0.0           # when live soft-dim adjust state started
         self._out_t0 = 0.0
         self._morphed = False           # False after a cancel: nothing to stretch
         self._targets: list[QPointF] = []
         self._src_rect = QRectF()       # the loop's own bounding box (the rectangle grows from here)
-        self._dst_rect = QRectF()       # the box that is sent (Qt pixels)
+        self._dst_rect = QRectF()       # the live box that is sent/saved (Qt pixels)
         self._center = QPointF()
+        self._hover_mode: str | None = None
+        self._drag_mode: str | None = None
+        self._drag_start = QPointF()
+        self._drag_rect = QRectF()
+        self._outside_press_pos = QPointF()
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
         self._timeout.setInterval(IDLE_TIMEOUT_MS)
@@ -276,6 +291,10 @@ class CircleOverlay(QWidget):
     def active(self) -> bool:
         return self._state != "hidden"
 
+    @property
+    def in_adjust(self) -> bool:
+        return self._state in ("morph", "adjust", "adjust_drag", "outside_press")
+
     # ---- open / close ----
     def begin(self) -> None:
         """Capture the screen, then ease in the dim layer. Call from the main thread."""
@@ -290,6 +309,9 @@ class CircleOverlay(QWidget):
         self._sy = self._shot.height / geo.height()
         self._points, self._targets = [], []
         self._press_t, self._morphed = None, False
+        self._hover_mode = self._drag_mode = None
+        self._adjust_t0 = 0.0
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self._t0 = time.perf_counter()
         self._state = "idle"
         self.show()
@@ -308,6 +330,8 @@ class CircleOverlay(QWidget):
         self._ticker.stop()
         self._timeout.stop()
         self._points, self._targets, self._shot = [], [], None
+        self._hover_mode = self._drag_mode = None
+        self.setCursor(Qt.CursorShape.CrossCursor)
         self.hide()
         dt_ms = (time.perf_counter() - t0) * 1000
         if dt_ms > 20.0:
@@ -317,12 +341,119 @@ class CircleOverlay(QWidget):
         self._state = "out"
         self._out_t0 = time.perf_counter()
         self._timeout.stop()
+        self._hover_mode = self._drag_mode = None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def dismiss(self, keep_crop: bool = True) -> None:
+        """Smoothly fade out the overlay. keep_crop=True keeps the latest box queued for Q (voice / Save / click outside)."""
+        if self._state in ("hidden", "out"):
+            return
+        if not keep_crop:
+            self.cancel()
+            return
+        if self._state in ("idle", "drawing"):
+            self.cancel()
+            return
+        was_interacting = self._state == "adjust_drag"
+        self._start_out()
+        if was_interacting:
+            self.interaction_changed.emit(False)
+        self.closed.emit(True)
 
     def cancel(self) -> None:
-        if self._state not in ("idle", "drawing"):
-            return                                   # already finishing, or hidden
+        if self._state in ("hidden", "out"):
+            return
+        was_interacting = self._state in ("drawing", "adjust_drag")
         self._start_out()
+        if was_interacting:
+            self.interaction_changed.emit(False)
+        self.closed.emit(False)
         self.cancelled.emit()
+
+    def _rect_to_phys(self, rect: QRectF) -> tuple[int, int, int, int]:
+        if self._shot is None:
+            return (0, 0, 0, 0)
+        W, H = self._shot.width, self._shot.height
+        l = max(0, min(W - 2, int(round(rect.left() * self._sx))))
+        t = max(0, min(H - 2, int(round(rect.top() * self._sy))))
+        r = max(l + 2, min(W, int(round(rect.right() * self._sx))))
+        b = max(t + 2, min(H, int(round(rect.bottom() * self._sy))))
+        return (l, t, r, b)
+
+    def _hit_test(self, pos: QPointF) -> str | None:
+        if not self._morphed or self._dst_rect.isEmpty():
+            return None
+        r = self._dst_rect
+        m = HANDLE_HIT_PX
+        if not r.adjusted(-m, -m, m, m).contains(pos):
+            return None
+        # Keep full outward grab zone while capping inward reach so thin single-line boxes stay movable inside
+        in_x = min(m, r.width() * 0.28)
+        in_y = min(m, r.height() * 0.28)
+        near_l = (r.left() - m) <= pos.x() <= (r.left() + in_x)
+        near_r = (r.right() - in_x) <= pos.x() <= (r.right() + m)
+        near_t = (r.top() - m) <= pos.y() <= (r.top() + in_y)
+        near_b = (r.bottom() - in_y) <= pos.y() <= (r.bottom() + m)
+        # Corners first (prioritize diagonal resize)
+        if near_t and near_l:
+            return "nw"
+        if near_t and near_r:
+            return "ne"
+        if near_b and near_l:
+            return "sw"
+        if near_b and near_r:
+            return "se"
+        if near_t:
+            return "n"
+        if near_b:
+            return "s"
+        if near_l:
+            return "w"
+        if near_r:
+            return "e"
+        if r.contains(pos):
+            return "move"
+        return None
+
+    def _cursor_for_mode(self, mode: str | None) -> Qt.CursorShape:
+        if mode in ("nw", "se"):
+            return Qt.CursorShape.SizeFDiagCursor
+        if mode in ("ne", "sw"):
+            return Qt.CursorShape.SizeBDiagCursor
+        if mode in ("n", "s"):
+            return Qt.CursorShape.SizeVerCursor
+        if mode in ("w", "e"):
+            return Qt.CursorShape.SizeHorCursor
+        if mode == "move":
+            return Qt.CursorShape.SizeAllCursor
+        return Qt.CursorShape.CrossCursor
+
+    def _apply_drag(self, pos: QPointF) -> None:
+        dx = pos.x() - self._drag_start.x()
+        dy = pos.y() - self._drag_start.y()
+        orig = self._drag_rect
+        mode = self._drag_mode
+        W, H = float(self.width()), float(self.height())
+        if mode == "move":
+            nw = orig.width()
+            nh = orig.height()
+            nx = max(0.0, min(W - nw, orig.left() + dx))
+            ny = max(0.0, min(H - nh, orig.top() + dy))
+            new_r = QRectF(nx, ny, nw, nh)
+        else:
+            l, t, r, b = orig.left(), orig.top(), orig.right(), orig.bottom()
+            if "w" in mode:
+                l = max(0.0, min(r - MIN_BOX_QT, orig.left() + dx))
+            if "e" in mode:
+                r = min(W, max(l + MIN_BOX_QT, orig.right() + dx))
+            if "n" in mode:
+                t = max(0.0, min(b - MIN_BOX_QT, orig.top() + dy))
+            if "s" in mode:
+                b = min(H, max(t + MIN_BOX_QT, orig.bottom() + dy))
+            new_r = QRectF(l, t, r - l, b - t)
+        self._dst_rect = new_r
+        self._src_rect = QRectF(new_r)
+        self._center = new_r.center()
 
     def _finish(self) -> None:
         pts = self._points
@@ -335,48 +466,106 @@ class CircleOverlay(QWidget):
         self._points = pts
         phys = [(p.x() * self._sx, p.y() * self._sy) for p in pts]
         size = (self._shot.width, self._shot.height)
+        xs_qt, ys_qt = [p.x() for p in pts], [p.y() for p in pts]
+        is_tap = len(pts) <= 2 or (max(xs_qt) - min(xs_qt) < 10.0 and max(ys_qt) - min(ys_qt) < 10.0)
+        pad = vision.CROP_PAD if is_tap else vision.DRAG_CROP_PAD
+        min_sz = vision.CROP_MIN if is_tap else vision.DRAG_CROP_MIN
         try:
-            l, t, r, b = vision.crop_box(phys, size)
+            l, t, r, b = vision.crop_box(phys, size, pad=pad, min_size=min_sz)
         except ValueError:                           # the path was off the screen
             self.cancel()
             return
         self._dst_rect = QRectF(l / self._sx, t / self._sy, (r - l) / self._sx, (b - t) / self._sy)
-        xs, ys = [p.x() for p in pts], [p.y() for p in pts]
-        self._src_rect = QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)).adjusted(-4, -4, 4, 4)
+        self._src_rect = QRectF(min(xs_qt), min(ys_qt), max(xs_qt) - min(xs_qt), max(ys_qt) - min(ys_qt)).adjusted(-4, -4, 4, 4)
         self._center = self._src_rect.center()
         self._targets = [_to_rect_edge(self._center, p, self._dst_rect) for p in pts]
         self._morphed = True
         self._morph_t0 = time.perf_counter()
+        self._adjust_t0 = self._morph_t0
         self._state = "morph"
         self._timeout.stop()
-        shot, self._shot = self._shot, None          # release the full-screen image off the overlay right away
-        self.drawn.emit(phys, shot)                  # Q starts NOW; the animation plays while it works
+        # Keep self._shot alive in adjust state so live resizes re-crop cleanly; freed in _end().
+        self.drawn.emit(phys, self._shot)
+        self.box_updated.emit((l, t, r, b), self._shot)
+        self.interaction_changed.emit(False)         # loop complete -> Q's mic wakes back up for zero-friction asking
         self.update()
 
     # ---- input ----
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.RightButton:
             self.cancel()
-        elif event.button() == Qt.MouseButton.LeftButton and self._state in ("idle", "drawing"):
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position()
+        if self._state in ("idle", "drawing"):
             self._timeout.stop()
             self._state = "drawing"
             self._press_t = time.perf_counter()
-            self._points = [event.position()]
+            self._points = [pos]
+            self.interaction_changed.emit(True)
             self.drawing_started.emit()
             self.update()
+        elif self._state == "adjust":
+            hit = self._hit_test(pos)
+            if hit is not None:
+                self._state = "adjust_drag"
+                self._drag_mode = hit
+                self._drag_start = pos
+                self._drag_rect = QRectF(self._dst_rect)
+                self.setCursor(self._cursor_for_mode(hit))
+                self.interaction_changed.emit(True)
+                self.update()
+            else:
+                self._state = "outside_press"
+                self._outside_press_pos = pos
 
     def mouseMoveEvent(self, event) -> None:
-        if self._state != "drawing" or len(self._points) >= MAX_POINTS:
-            return
         p = event.position()
-        last = self._points[-1]
-        if (p - last).manhattanLength() >= MIN_STEP_PX:
-            self._points.append(p)
-            self.update()     # full overlay repaint prevents clipped thinning seams on overlaps
+        if self._state == "drawing":
+            if len(self._points) >= MAX_POINTS:
+                return
+            last = self._points[-1]
+            if (p - last).manhattanLength() >= MIN_STEP_PX:
+                self._points.append(p)
+                self.update()     # full overlay repaint prevents clipped thinning seams on overlaps
+        elif self._state == "adjust":
+            hit = self._hit_test(p)
+            if hit != self._hover_mode:
+                self._hover_mode = hit
+                self.setCursor(self._cursor_for_mode(hit))
+                self.update()
+        elif self._state == "adjust_drag":
+            self._apply_drag(p)
+            self.update()
+        elif self._state == "outside_press":
+            if (p - self._outside_press_pos).manhattanLength() >= OUTSIDE_DRAG_PX:
+                self._state = "drawing"
+                self._morphed = False
+                self._hover_mode = self._drag_mode = None
+                self._press_t = time.perf_counter()
+                self._points = [self._outside_press_pos, p]
+                self.setCursor(Qt.CursorShape.CrossCursor)
+                self.interaction_changed.emit(True)
+                self.update()
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._state == "drawing":
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._state == "drawing":
             self._finish()
+        elif self._state == "adjust_drag":
+            self._state = "adjust"
+            self._drag_mode = None
+            self._hover_mode = self._hit_test(event.position())
+            self.setCursor(self._cursor_for_mode(self._hover_mode))
+            if self._shot is not None:
+                self.box_updated.emit(self._rect_to_phys(self._dst_rect), self._shot)
+            self.interaction_changed.emit(False)
+            self.update()
+        elif self._state == "outside_press":
+            # Plain click outside the live box: close overlay smoothly so user can use apps behind it (keeps crop for Q).
+            self.dismiss(keep_crop=True)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -385,18 +574,28 @@ class CircleOverlay(QWidget):
     # ---- animation clock ----
     def _tick(self) -> None:
         now = time.perf_counter()
-        if self._state == "morph" and now - self._morph_t0 >= MORPH_S + HOLD_S:
-            self._start_out()
+        if self._state == "morph" and now - self._morph_t0 >= MORPH_S:
+            self._state = "adjust"
+            self._points = []
+            self._targets = []
+            self._src_rect = QRectF(self._dst_rect)
+            self.update()
+            return
         if self._state == "out" and now - self._out_t0 >= OUT_S:
             self._end()
             return
         settling = now - self._t0 < HINT_DELAY_S + HINT_IN_S + 0.1
         pressing = self._press_t is not None and now - self._press_t < HINT_OUT_S + 0.05
-        if self._state in ("morph", "out") or settling or pressing:
-            self.update()                             # drawing itself repaints only around the pen (mouseMoveEvent)
+        adjust_easing = self._state == "adjust" and now - self._adjust_t0 < MORPH_S + ADJUST_DIM_S + 0.05
+        if self._state in ("morph", "out") or settling or pressing or adjust_easing:
+            self.update()                             # drawing/dragging repaints on mouseMoveEvent
 
     def _morph_t(self, now: float) -> float:
-        return _ease_out((now - self._morph_t0) / MORPH_S) if self._morphed else 0.0
+        if not self._morphed:
+            return 0.0
+        if self._state in ("adjust", "adjust_drag", "outside_press", "out"):
+            return 1.0
+        return _ease_out((now - self._morph_t0) / MORPH_S)
 
     # ---- painting ----
     def paintEvent(self, _event) -> None:
@@ -410,8 +609,13 @@ class CircleOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setOpacity(master)
 
-        # 1. the dim layer, with a spotlight hole once the rectangle appears
+        # 1. the dim layer, gently easing softer around the live box in adjust mode
         dim = _ease_out((now - self._t0) / DIM_IN_S)
+        if self._morphed and self._adjust_t0 > 0.0:
+            soft_t = _smooth((now - self._adjust_t0) / (MORPH_S + ADJUST_DIM_S))
+            dim_scale = _lerp(1.0, ADJUST_DIM_RATIO, soft_t)
+        else:
+            dim_scale = 1.0
         area = QPainterPath()
         area.setFillRule(Qt.FillRule.OddEvenFill)
         area.addRect(QRectF(self.rect()))
@@ -421,23 +625,28 @@ class CircleOverlay(QWidget):
                           _lerp(self._src_rect.top(), self._dst_rect.top(), m),
                           _lerp(self._src_rect.width(), self._dst_rect.width(), m),
                           _lerp(self._src_rect.height(), self._dst_rect.height(), m))
-            rad = RECT_RADIUS * _smooth(m * 1.5)
+            rad = min(RECT_RADIUS, min(rect.width(), rect.height()) * 0.42) * _smooth(m * 1.5)
             area.addRoundedRect(rect, rad, rad)      # OddEvenFill punches the spotlight hole with no boolean path subtraction
-        p.fillPath(area, QColor(0, 0, 0, int(DIM_ALPHA * dim)))
+        p.fillPath(area, QColor(0, 0, 0, int(DIM_ALPHA * dim * dim_scale)))
 
         # 2. (the hint now lives in the island's card)
 
-        # 3. the rounded rectangle that is sent
+        # 3. the rounded rectangle that is sent / resized
         if rect is not None:
+            rad = min(RECT_RADIUS, min(rect.width(), rect.height()) * 0.42)
             a = _smooth(m)
             p.setOpacity(master * a)
             p.setBrush(QColor(r, g, b, RECT_FILL_ALPHA))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(rect, RECT_RADIUS, RECT_RADIUS)
+            p.drawRoundedRect(rect, rad, rad)
             p.setBrush(Qt.BrushStyle.NoBrush)
             for width, alpha in RECT_PASSES:
                 p.setPen(QPen(QColor(r, g, b, alpha), width))
-                p.drawRoundedRect(rect, RECT_RADIUS, RECT_RADIUS)
+                p.drawRoundedRect(rect, rad, rad)
+            # Subtle corner & edge resize handles once the loop settles into the live box
+            if m > 0.65:
+                ha = _smooth((m - 0.65) / 0.35)
+                self._paint_handles(p, rect, rad, (r, g, b), master * ha)
 
         # 4. the stroke (it slides onto the rectangle's edges while it fades away)
         if self._points:
@@ -449,6 +658,74 @@ class CircleOverlay(QWidget):
             self._paint_stroke(p, pts, (r, g, b))
             if self._state == "drawing":
                 self._paint_head(p, pts[-1], (r, g, b))
+
+    def _paint_handles(self, p: QPainter, rect: QRectF, rad: float, rgb: tuple, alpha: float) -> None:
+        r, g, b = rgb
+        active = self._drag_mode or self._hover_mode
+        hot_rgb = theme.color("text")
+        arm = min(14.0, max(5.0, min(rect.width(), rect.height()) * 0.28))
+        p.setOpacity(alpha)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # Corner L-brackets
+        corners = (
+            ("nw", rect.left(), rect.top(), 1.0, 1.0),
+            ("ne", rect.right(), rect.top(), -1.0, 1.0),
+            ("sw", rect.left(), rect.bottom(), 1.0, -1.0),
+            ("se", rect.right(), rect.bottom(), -1.0, -1.0),
+        )
+        for key, cx, cy, sx, sy in corners:
+            is_hi = active == key
+            col = QColor(hot_rgb[0], hot_rgb[1], hot_rgb[2], 245) if is_hi else QColor(255, 255, 255, 215)
+            pen_w = 3.2 if is_hi else 2.2
+            p.setPen(QPen(col, pen_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            path = QPainterPath()
+            if rad >= 4.0:
+                d = rad * 2.0
+                if key == "nw":
+                    path.moveTo(cx, cy + max(rad, arm))
+                    path.lineTo(cx, cy + rad)
+                    path.arcTo(QRectF(cx, cy, d, d), 180.0, -90.0)
+                    path.lineTo(cx + max(rad, arm), cy)
+                elif key == "ne":
+                    path.moveTo(cx - max(rad, arm), cy)
+                    path.lineTo(cx - rad, cy)
+                    path.arcTo(QRectF(cx - d, cy, d, d), 90.0, -90.0)
+                    path.lineTo(cx, cy + max(rad, arm))
+                elif key == "sw":
+                    path.moveTo(cx + max(rad, arm), cy)
+                    path.lineTo(cx + rad, cy)
+                    path.arcTo(QRectF(cx, cy - d, d, d), 270.0, -90.0)
+                    path.lineTo(cx, cy - max(rad, arm))
+                else:
+                    path.moveTo(cx, cy - max(rad, arm))
+                    path.lineTo(cx, cy - rad)
+                    path.arcTo(QRectF(cx - d, cy - d, d, d), 0.0, -90.0)
+                    path.lineTo(cx - max(rad, arm), cy)
+            else:
+                path.moveTo(cx + sx * arm, cy)
+                path.lineTo(cx, cy)
+                path.lineTo(cx, cy + sy * arm)
+            p.drawPath(path)
+
+        # Edge pill ticks (visible when box has room; brighten on hover/drag)
+        w, h = rect.width(), rect.height()
+        if w >= 48.0:
+            tick = min(22.0, w * 0.22)
+            mx = rect.center().x()
+            for key, ey in (("n", rect.top()), ("s", rect.bottom())):
+                is_hi = active == key
+                col = QColor(hot_rgb[0], hot_rgb[1], hot_rgb[2], 235) if is_hi else QColor(255, 255, 255, 115)
+                p.setPen(QPen(col, 3.0 if is_hi else 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(mx - tick * 0.5, ey), QPointF(mx + tick * 0.5, ey))
+        if h >= 48.0:
+            tick = min(22.0, h * 0.22)
+            my = rect.center().y()
+            for key, ex in (("w", rect.left()), ("e", rect.right())):
+                is_hi = active == key
+                col = QColor(hot_rgb[0], hot_rgb[1], hot_rgb[2], 235) if is_hi else QColor(255, 255, 255, 115)
+                p.setPen(QPen(col, 3.0 if is_hi else 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(ex, my - tick * 0.5), QPointF(ex, my + tick * 0.5))
 
     def _paint_stroke(self, p: QPainter, pts: list, rgb: tuple) -> None:
         r, g, b = rgb

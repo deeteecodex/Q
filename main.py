@@ -496,10 +496,28 @@ def main() -> None:
     circle_save_bridge = _CircleSaveBridge()
     circle_epoch = [0]
     circle_seq = [0]
-    pending_crop = [None]                  # (seq, lossless PIL crop) held briefly for the "Save shot" mitosis pill
+    circle_has_box = [False]               # True once the first loop completes (switches Full Screen -> Save once)
+    pending_crop = [None]                  # (seq, lossless PIL crop) held for the "Save" mitosis pill
+    circle_full_shot = [None]              # pre-dim full-screen PIL copy while Circle-to-search is open
+    circle_saving_full = [False]           # True while cancelling overlay because user clicked "Full Screen"
 
     def _drop_pending_crop(*_) -> None:
         pending_crop[0] = None
+
+    def _circle_accent_hex() -> str:
+        ar, ag, ab = theme.color("accent")
+        return f"#{ar:02x}{ag:02x}{ab:02x}"
+
+    def _save_image_async(seq: int, img, label: str) -> None:
+        def _save_worker() -> None:
+            try:
+                out_path = vision.save_crop_png(img)
+            except Exception as exc:
+                circle_save_bridge.failed.emit(seq, repr(exc))
+                return
+            circle_save_bridge.saved.emit(seq, str(out_path))
+
+        threading.Thread(target=_save_worker, name=f"circle-save-{label}", daemon=True).start()
 
     def _on_crop_saved(seq: int, path_str: str) -> None:
         print(f"[circle] saved screenshot: {path_str}")
@@ -523,16 +541,21 @@ def main() -> None:
         if item is None:
             return
         seq, img = item
+        circle.dismiss(keep_crop=True)     # fade out live box; crop remains queued for Q
+        _save_image_async(seq, img, "crop")
 
-        def _save_worker() -> None:
-            try:
-                out_path = vision.save_crop_png(img)
-            except Exception as exc:
-                circle_save_bridge.failed.emit(seq, repr(exc))
-                return
-            circle_save_bridge.saved.emit(seq, str(out_path))
-
-        threading.Thread(target=_save_worker, name="circle-save", daemon=True).start()
+    def _save_full_screen() -> None:
+        full_img = circle_full_shot[0]
+        circle_full_shot[0] = None
+        pending_crop[0] = None
+        if full_img is None:
+            circle_pill.dismiss()
+            return
+        circle_seq[0] += 1
+        seq = circle_seq[0]
+        circle_saving_full[0] = True
+        circle.cancel()
+        _save_image_async(seq, full_img, "full")
 
     def _mute_for_circle() -> None:
         circle_muted[0] = True
@@ -549,36 +572,79 @@ def main() -> None:
             turns.suspended = island.dictating
         _sync_audio_gates()
 
+    def _on_circle_interaction(busy: bool) -> None:
+        if busy:
+            _mute_for_circle()
+        else:
+            _resume_after_circle()         # box settled -> Q wakes up immediately (zero Enter / double-click)
+
     def start_circle() -> None:
         if not island.listening or circle.active:
             return
         _drop_pending_crop()
+        circle_full_shot[0] = None
+        circle_saving_full[0] = False
+        circle_has_box[0] = False
         circle_pill.dismiss()
         _mute_for_circle()                 # stop mic/VAD & drop partial speech before the overlay opens
         circle.begin()                     # screenshot first, then the dim layer...
+        shot = getattr(circle, "_shot", None)
+        circle_full_shot[0] = shot.copy() if shot is not None else None
         island.begin_circle()              # ...then the island (raised above the overlay) shows the hint
+        circle_pill.start_action(          # mitosis split right away with "Full Screen" above the dim overlay
+            "Full Screen",
+            _save_full_screen,
+            timeout_s=0.0,
+            accent=_circle_accent_hex(),
+            icon="fullscreen",
+        )
+        circle_pill.raise_()
+        island.raise_()
         sfx.play("circle")                 # the sparkle when circle to search starts (not when the circle is sent)
+
+    def _on_circle_closed(keep_crop: bool) -> None:
+        circle_full_shot[0] = None
+        circle_has_box[0] = False
+        _resume_after_circle()
+        if keep_crop:
+            if circle_pill._mode == "action" and circle_pill._action_cb is not None:
+                circle_pill.update_action("Save", _save_pending_crop, timeout_s=15.0, icon="save")
+            return                         # voice / click outside / Save: keep crop queued & let pill show Saved/countdown
+        if circle_saving_full[0]:
+            circle_saving_full[0] = False  # keep pill open so "Saved" status displays
+            return
+        circle_epoch[0] += 1
+        _drop_pending_crop()
+        if brain is not None:
+            brain.clear_image()
+        circle_pill.dismiss()
 
     def _bump_circle_epoch(active: bool = False) -> None:
         if not active:
             circle_epoch[0] += 1
             _drop_pending_crop()
+            circle_full_shot[0] = None
+            circle_saving_full[0] = False
+            circle_has_box[0] = False
             circle_pill.dismiss()
             if brain is not None:
                 brain.clear_image()
 
-    def on_circle_drawn(points, shot) -> None:
-        # After a circle, Q does NOT describe it by itself. The crop is held in memory and rides along with my next
-        # spoken turn(s): zero API call until I ask. Alongside it, a liquid-mitosis pill offers one-click PNG save
-        # to Windows' native Screenshots folder.
+    def _on_circle_box_updated(box, shot) -> None:
+        # Fires on loop release AND on every resize/move release: immediately updates both Q's queued crop
+        # and what "Save" writes (zero API calls until the user speaks).
+        circle_full_shot[0] = None
+        circle_saving_full[0] = False
+        first_box = not circle_has_box[0]
+        circle_has_box[0] = True
         circle_seq[0] += 1
         seq = circle_seq[0]
         epoch = circle_epoch[0]
         try:
-            box = vision.crop_box(points, shot.size)
             raw_crop = shot.crop(box)
         except Exception as exc:
             print(f"[circle] could not keep the crop: {exc!r}")
+            circle_pill.dismiss()
             return
         pending_crop[0] = (seq, raw_crop)
 
@@ -589,28 +655,45 @@ def main() -> None:
                 except Exception as exc:
                     print(f"[circle] could not encode the crop: {exc!r}")
                     return
-                if island.listening and epoch == circle_epoch[0]:
+                if island.listening and epoch == circle_epoch[0] and seq == circle_seq[0]:
                     brain.attach_image(jpeg)
 
             threading.Thread(target=_crop_worker, name="circle-crop", daemon=True).start()
-            island.show_notice("Circled. Ask away.")
+            if first_box:
+                island.show_notice("Circled. Ask away.")
 
-        ar, ag, ab = theme.color("accent")
-        circle_pill.start_action(
-            "Save shot",
-            _save_pending_crop,
-            timeout_s=15.0,
-            accent=f"#{ar:02x}{ag:02x}{ab:02x}",
-            icon="save",
-        )
+        if first_box:
+            circle_pill.update_action(
+                "Save",
+                _save_pending_crop,
+                timeout_s=0.0,             # stays ready while live box is open (dismissed on cancel/save/speech-end)
+                accent=_circle_accent_hex(),
+                icon="save",
+            )
+            circle_pill.raise_()
+            island.raise_()
+        else:
+            circle_pill.update_action(
+                "Save",
+                _save_pending_crop,
+                timeout_s=0.0,
+                accent=_circle_accent_hex(),
+                icon="save",
+            )
+
+    def _on_speech_started_close_circle(*_) -> None:
+        if circle.in_adjust:
+            circle.dismiss(keep_crop=True)  # talking closes the live box automatically (zero Enter/double-click!)
+            circle_pill.dismiss()
 
     island.circle_requested.connect(start_circle)
     circle.drawing_started.connect(island.collapse_hint)
+    circle.interaction_changed.connect(_on_circle_interaction)
     circle.cancelled.connect(island.end_circle)
-    circle.cancelled.connect(_resume_after_circle)
     circle.drawn.connect(island.end_circle)
-    circle.drawn.connect(_resume_after_circle)
-    circle.drawn.connect(on_circle_drawn)                  # after island.end_circle (connected above)
+    circle.box_updated.connect(_on_circle_box_updated)     # after island.end_circle (connected above)
+    circle.closed.connect(_on_circle_closed)
+    vad.speech_started.connect(_on_speech_started_close_circle)
     overlay.active_changed.connect(_bump_circle_epoch)     # dismissing Q drops it
     island.listening_changed.connect(_bump_circle_epoch)   # so does pausing it
     overlay.active_changed.connect(lambda active: None if active else (circle.cancel(), _resume_after_circle()))

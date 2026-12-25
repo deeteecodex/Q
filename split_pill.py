@@ -142,6 +142,11 @@ def _ease_in_out_cubic(t: float) -> float:
     return 4.0 * t * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 3) * 0.5
 
 
+def _ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1.0 - (1.0 - t) ** 3
+
+
 def _surface_rgba() -> tuple[int, int, int, int]:
     return theme.surface_rgba() if theme is not None else (14, 14, 16, 235)
 
@@ -196,10 +201,13 @@ class SplitPill(QWidget):
         self._status_accent = QColor("#7EF2A6")
         self._status_deadline = 0.0
         self._action_label = ""
+        self._action_prev_label = ""
         self._action_cb: Callable[[], None] | None = None
         self._action_accent = QColor("#5EC8F5")
         self._action_deadline = 0.0
         self._action_icon = "save"
+        self._action_prev_icon = "save"
+        self._action_sweep_t = 1.0
         self._deadline = 0.0
         self._done_at = 0.0
         self._reminded = False
@@ -303,13 +311,54 @@ class SplitPill(QWidget):
         """Bud a clickable one-shot action pill via the exact same liquid mitosis animation."""
         self._mode = "action"
         self._action_label = (label or "Save").strip()[:22]
+        self._action_prev_label = ""
         self._action_cb = on_click
         self._action_accent = QColor(accent)
         self._action_icon = icon
+        self._action_prev_icon = icon
+        self._action_sweep_t = 1.0
         self._action_deadline = time.monotonic() + float(timeout_s) if timeout_s > 0 else 0.0
         self._status_deadline = 0.0
         self._btn_action_close_rect = QRectF()
         self._trigger_birth()
+
+    def update_action(
+        self,
+        label: str,
+        on_click: Callable[[], None],
+        *,
+        timeout_s: float = 15.0,
+        accent: str | None = None,
+        icon: str | None = None,
+    ) -> None:
+        """Sweep-up the current action text/icon in place without re-splitting."""
+        if self._phase in ("hidden", "merging") or self._mode != "action":
+            self.start_action(
+                label,
+                on_click,
+                timeout_s=timeout_s,
+                accent=accent if accent is not None else self._action_accent.name(),
+                icon=icon if icon is not None else self._action_icon,
+            )
+            return
+        new_label = (label or "Save").strip()[:22]
+        new_icon = icon if icon is not None else self._action_icon
+        if new_label != self._action_label or new_icon != self._action_icon:
+            self._action_prev_label = self._action_label
+            self._action_prev_icon = self._action_icon
+            self._action_sweep_t = 0.0
+        self._action_label = new_label
+        self._action_icon = new_icon
+        self._action_cb = on_click
+        if accent is not None:
+            self._action_accent = QColor(accent)
+        self._action_deadline = time.monotonic() + float(timeout_s) if timeout_s > 0 else 0.0
+        self._status_deadline = 0.0
+        self._jelly_v += -38.0
+        self._last_t = time.monotonic()
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
 
     def active_right_extent(self) -> float:
         """Horizontal offset past StatusIsland's right edge while this pill is visible (0 when hidden)."""
@@ -514,6 +563,8 @@ class SplitPill(QWidget):
             if elapsed_done > 20.0:
                 self.dismiss()
         elif self._mode == "action":
+            if self._action_sweep_t < 1.0:
+                self._action_sweep_t = min(1.0, self._action_sweep_t + dt / 0.28)
             if self._action_deadline > 0.0 and now >= self._action_deadline:
                 self.dismiss()
         elif self._mode == "status":
@@ -869,25 +920,30 @@ class SplitPill(QWidget):
             return
 
         if self._mode == "action":
-            # Crisp vector download-to-tray icon (matches Snipping Tool save semantics)
             ic_cx = pill_rect.left() + 20.0
-            pen_c = QColor(accent.red(), accent.green(), accent.blue(), int(245 * text_alpha))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(pen_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            # Down arrow
-            p.drawLine(QPointF(ic_cx, cy - 5.5), QPointF(ic_cx, cy + 2.0))
-            p.drawLine(QPointF(ic_cx - 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
-            p.drawLine(QPointF(ic_cx + 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
-            # Tray base
-            p.drawLine(QPointF(ic_cx - 5.0, cy + 3.0), QPointF(ic_cx - 5.0, cy + 5.5))
-            p.drawLine(QPointF(ic_cx - 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 5.5))
-            p.drawLine(QPointF(ic_cx + 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 3.0))
-
-            p.setFont(crisp_font(UI_FONT, 12, QFont.Weight.DemiBold))
-            p.setPen(QColor(246, 249, 252, int(255 * text_alpha)))
+            slide_h = min(18.0, h * 0.46)
+            sweep = _ease_out_cubic(self._action_sweep_t) if self._action_sweep_t < 1.0 else 1.0
             right_pad = 16.0 + 28.0 * self._hover_t
+            text_w = max(20.0, pill_rect.width() - 34.0 - right_pad)
+            p.setFont(crisp_font(UI_FONT, 12, QFont.Weight.DemiBold))
+
+            if sweep < 1.0 and self._action_prev_label:
+                old_a = text_alpha * (1.0 - sweep)
+                old_dy = -sweep * slide_h
+                self._draw_action_icon(p, self._action_prev_icon, ic_cx, cy + old_dy, accent, old_a)
+                p.setPen(QColor(246, 249, 252, int(255 * old_a)))
+                p.drawText(
+                    QRectF(pill_rect.left() + 34.0, pill_rect.top() + old_dy, text_w, h),
+                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    self._action_prev_label,
+                )
+
+            new_a = text_alpha * sweep
+            new_dy = (1.0 - sweep) * slide_h
+            self._draw_action_icon(p, self._action_icon, ic_cx, cy + new_dy, accent, new_a)
+            p.setPen(QColor(246, 249, 252, int(255 * new_a)))
             p.drawText(
-                QRectF(pill_rect.left() + 34.0, pill_rect.top(), max(20.0, pill_rect.width() - 34.0 - right_pad), h),
+                QRectF(pill_rect.left() + 34.0, pill_rect.top() + new_dy, text_w, h),
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                 self._action_label,
             )
@@ -992,6 +1048,32 @@ class SplitPill(QWidget):
             m = btn_d * 0.32
             p.drawLine(QPointF(close_x + m, btn_y + m), QPointF(close_x + btn_d - m, btn_y + btn_d - m))
             p.drawLine(QPointF(close_x + btn_d - m, btn_y + m), QPointF(close_x + m, btn_y + btn_d - m))
+
+
+    @staticmethod
+    def _draw_action_icon(p: QPainter, icon: str, ic_cx: float, cy: float, accent: QColor, alpha: float) -> None:
+        if alpha <= 0.01:
+            return
+        pen_c = QColor(accent.red(), accent.green(), accent.blue(), int(245 * alpha))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(pen_c, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if icon == "fullscreen":
+            # Crisp 4-corner viewfinder brackets
+            r = 5.2
+            arm = 3.0
+            for sx in (-1.0, 1.0):
+                for sy in (-1.0, 1.0):
+                    cx_e, cy_e = ic_cx + sx * r, cy + sy * r
+                    p.drawLine(QPointF(cx_e, cy_e), QPointF(cx_e - sx * arm, cy_e))
+                    p.drawLine(QPointF(cx_e, cy_e), QPointF(cx_e, cy_e - sy * arm))
+            return
+        # Default "save": downward arrow into tray
+        p.drawLine(QPointF(ic_cx, cy - 5.5), QPointF(ic_cx, cy + 2.0))
+        p.drawLine(QPointF(ic_cx - 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
+        p.drawLine(QPointF(ic_cx + 3.2, cy - 1.2), QPointF(ic_cx, cy + 2.2))
+        p.drawLine(QPointF(ic_cx - 5.0, cy + 3.0), QPointF(ic_cx - 5.0, cy + 5.5))
+        p.drawLine(QPointF(ic_cx - 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 5.5))
+        p.drawLine(QPointF(ic_cx + 5.0, cy + 5.5), QPointF(ic_cx + 5.0, cy + 3.0))
 
 
 if __name__ == "__main__":

@@ -25,8 +25,10 @@ EFFORT = "low"
 MAX_WIDTH = 1280          # full-screen captures are scaled down to this width (measured: 192 tokens at detail "low")
 JPEG_QUALITY = 80
 MAX_OUTPUT_TOKENS = 400
-CROP_PAD = 24             # circle to search: padding around the drawn path, in screenshot pixels
-CROP_MIN = 240            # ...and the smallest crop (so a tap still gets context). circle.py draws the SAME box.
+CROP_PAD = 24             # circle to search: padding around a plain tap, in screenshot pixels
+CROP_MIN = 240            # ...and the smallest crop for a tap (so a tap still gets context).
+DRAG_CROP_PAD = 6         # tight padding around a dragged loop (lets you isolate a single line)
+DRAG_CROP_MIN = 16        # minimum box dimension for a dragged/resized loop in screenshot pixels
 
 INSTRUCTIONS = (
     "You are the eyes of my voice assistant. I will show you a screenshot of my screen and a question. "
