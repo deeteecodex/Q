@@ -173,8 +173,13 @@ class GpuAuroraOverlay(QObject):
         self.target_level = max(0.0, min(1.0, level))
 
     def set_dimmed(self, dimmed: bool) -> None:
-        """Paused (I took over): the glow and the waves go quiet. The next summon resets it."""
+        """Paused (I took over): the glow and the waves go quiet, and bubbles stop/clear immediately."""
         self._dim_target = PAUSED_DIM if dimmed else 1.0
+        if dimmed:
+            self.target_level = 0.0
+            self._spawn_acc = 0.0
+            self._busy = [0.0] * MAX_BUBBLES
+            self._bridge.clearBubbles.emit()
 
     def spin_roundabout(self, direction: int = 1, duration_s: float = 0.45) -> None:
         """Quick 360-degree aurora sweep (forward on Eyes & Hands ON, reverse from current angle on OFF)."""
@@ -186,6 +191,7 @@ class GpuAuroraOverlay(QObject):
     def fade_in(self) -> None:
         self._target = 1.0
         self._dim_target = 1.0                             # every summon starts at full brightness
+        self._spawn_acc = 0.0
         if not self.timer.isActive():
             self._place()
             self._view.show()
@@ -195,6 +201,7 @@ class GpuAuroraOverlay(QObject):
 
     def fade_out(self) -> None:
         self._target = 0.0
+        self._spawn_acc = 0.0
         self.active_changed.emit(False)
 
     def toggle(self) -> None:
@@ -217,7 +224,7 @@ class GpuAuroraOverlay(QObject):
         self._dim += (self._dim_target - self._dim) * min(1.0, 6.0 * dt)
         self.presence = p * p * (3 - 2 * p) * self._dim
 
-        if self.demo_mode:
+        if self.demo_mode and self._dim_target >= 1.0:
             t = now - self._t0
             raw = 0.5 + 0.35 * math.sin(t * 1.1) + 0.15 * math.sin(t * 5.3)
             self.target_level = max(0.0, min(1.0, raw))
@@ -268,7 +275,7 @@ class GpuAuroraOverlay(QObject):
         return 0, h - s, 1, 0
 
     def _update_bubbles(self, dt: float, now: float) -> None:
-        if self.level <= 0.06:
+        if self._dim_target < 1.0 or self.level <= 0.06:
             self._spawn_acc = 0.0
             return
         self._spawn_acc += 22.0 * self.level * self.presence * dt     # louder -> more bubbles

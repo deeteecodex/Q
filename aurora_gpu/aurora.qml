@@ -97,7 +97,10 @@ Item {
             if (item) item.start(x, y, vx, vy, r, life, cr, cg, cb)
         }
         function onClearBubbles() {
-            for (var i = 0; i < rep.count; i++) rep.itemAt(i).stop()
+            for (var i = 0; i < rep.count; i++) {
+                var item = rep.itemAt(i)
+                if (item) item.stop()
+            }
         }
     }
 }

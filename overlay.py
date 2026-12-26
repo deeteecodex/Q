@@ -114,8 +114,12 @@ class AuroraOverlay(QWidget):
         self.target_level = max(0.0, min(1.0, level))
 
     def set_dimmed(self, dimmed: bool) -> None:
-        """Paused (I took over): the glow and the waves go quiet. The next summon resets it."""
+        """Paused (I took over): the glow and the waves go quiet, and bubbles stop/clear immediately."""
         self._dim_target = PAUSED_DIM if dimmed else 1.0
+        if dimmed:
+            self.target_level = 0.0
+            self._spawn_acc = 0.0
+            self.bubbles.clear()
 
     def spin_roundabout(self, direction: int = 1, duration_s: float = 0.45) -> None:
         """No-op on the CPU fallback overlay (GPU aurora plays the 360-degree sweep)."""
@@ -158,7 +162,7 @@ class AuroraOverlay(QWidget):
         self._dim += (self._dim_target - self._dim) * min(1.0, 6.0 * dt)   # ease toward dimmed / normal
         self.presence = p * p * (3 - 2 * p) * self._dim   # smoothstep: slow start, fast middle, slow end; paused = dimmer
 
-        if self.demo_mode:
+        if self.demo_mode and self._dim_target >= 1.0:
             # Fake speech: slow swell + faster flutter
             raw = 0.5 + 0.35 * math.sin(self.t * 1.1) + 0.15 * math.sin(self.t * 5.3)
             self.target_level = max(0.0, min(1.0, raw))
@@ -253,11 +257,14 @@ class AuroraOverlay(QWidget):
         )
 
     def _update_bubbles(self, dt: float) -> None:
-        self._spawn_acc += (2.0 + 22.0 * self.level) * self.presence * dt   # louder -> more bubbles
-        while self._spawn_acc >= 1.0:
-            self._spawn_acc -= 1.0
-            if len(self.bubbles) < MAX_BUBBLES:
-                self._spawn_bubble()
+        if self._dim_target < 1.0 or self.level <= 0.06:
+            self._spawn_acc = 0.0
+        else:
+            self._spawn_acc += 22.0 * self.level * self.presence * dt   # louder -> more bubbles
+            while self._spawn_acc >= 1.0:
+                self._spawn_acc -= 1.0
+                if len(self.bubbles) < MAX_BUBBLES:
+                    self._spawn_bubble()
         for b in self.bubbles:
             b.update(dt)
         self.bubbles = [b for b in self.bubbles if b.alive]

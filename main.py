@@ -41,6 +41,7 @@ import vision
 from audio_devices import AudioDeviceWatcher
 from audio_in import SAMPLE_RATE, MicListener
 from brain import FALLBACK_LINE, BrainWorker, display_model_label, has_api_key
+from capture_guard import CaptureGuard
 from circle import CircleOverlay
 from clips import HereCue, ThinkingCue, todays_greeting_category
 from confirm import ConfirmGate
@@ -124,6 +125,7 @@ def main() -> None:
     blocks = queue.Queue(maxsize=200)
 
     overlay = make_overlay()               # the aurora, starts hidden (GPU if it works on this PC, else CPU)
+    overlay.demo_mode = False              # real app: never fake loudness surges/bubbles before mic starts
     island = StatusIsland()                # Dynamic-Island pill with the Pause / Resume button inside (starts hidden)
     circle = CircleOverlay()               # the circle-to-search drawing layer (starts hidden)
     toast = LinkToast()                    # sweeps in, bottom right, with the link Q found (starts hidden)
@@ -140,6 +142,10 @@ def main() -> None:
     split_pill.play_sound = sfx.play
     circle_pill = SplitPill(island, extra_shift_fn=split_pill.active_right_extent)
     circle_pill.play_sound = sfx.play
+    # Hide floating overlays (not the dock) from screenshots & screen capture; live-togglable in Config.
+    capture_guard = CaptureGuard(enabled=dock.hide_from_capture)
+    capture_guard.register(overlay, island, split_pill, circle_pill, lip, toast, ghost)
+    dock.hide_from_capture_changed.connect(capture_guard.set_enabled)
     lip_ctrl = PullLipController(lip, dock, island)
     def _open_dock_from_lip() -> None:
         lip.hide_now()

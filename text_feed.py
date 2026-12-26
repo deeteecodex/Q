@@ -1690,6 +1690,7 @@ class TextFeedDock(QWidget):
     hands_toggled = Signal(bool)
     voice_toggled = Signal(bool)
     season_changed = Signal(str)
+    hide_from_capture_changed = Signal(bool)
     llm_provider_changed = Signal(str)
     _local_models_ready = Signal(list)
     closed = Signal()
@@ -2414,6 +2415,23 @@ class TextFeedDock(QWidget):
         rrow.addWidget(self._reminders_btn)
         lay.addLayout(rrow)
 
+        self._hide_capture_on = bool(load_dock_config().get("hide_from_capture", True))
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        clbl = QLabel("Hide Overlays from Screenshots")
+        clbl.setStyleSheet(
+            f'color: #f4f4f6; font-family: "{UI_FONT}", "Segoe UI Variable", "Segoe UI"; font-size: 13px; font-weight: 500;'
+        )
+        self._hide_capture_btn = self._mini_btn("On" if self._hide_capture_on else "Off")
+        self._hide_capture_btn.setCheckable(True)
+        self._hide_capture_btn.setChecked(self._hide_capture_on)
+        self._hide_capture_btn.clicked.connect(self._toggle_hide_from_capture)
+        self._sync_hide_capture_btn()
+        crow.addWidget(clbl)
+        crow.addStretch(1)
+        crow.addWidget(self._hide_capture_btn)
+        lay.addLayout(crow)
+
         # ---- LLM Provider & Local Model Picker (auto-detects Ollama / LM Studio) ----
         self._local_models: list[dict] = []
         self._local_scan_busy = False
@@ -2569,6 +2587,22 @@ class TextFeedDock(QWidget):
         if hasattr(self, "_reminders_btn"):
             self._reminders_btn.setChecked(self._reminders_on)
             self._reminders_btn.setText("On" if self._reminders_on else "Off")
+
+    @property
+    def hide_from_capture(self) -> bool:
+        return bool(getattr(self, "_hide_capture_on", True))
+
+    def _toggle_hide_from_capture(self) -> None:
+        from ui_fx import save_dock_config
+        self._hide_capture_on = not self._hide_capture_on
+        save_dock_config({"hide_from_capture": self._hide_capture_on})
+        self._sync_hide_capture_btn()
+        self.hide_from_capture_changed.emit(self._hide_capture_on)
+
+    def _sync_hide_capture_btn(self) -> None:
+        if hasattr(self, "_hide_capture_btn"):
+            self._hide_capture_btn.setChecked(self._hide_capture_on)
+            self._hide_capture_btn.setText("On" if self._hide_capture_on else "Off")
 
     def _sync_llm_buttons(self) -> None:
         if not hasattr(self, "_llm_openai_btn"):
