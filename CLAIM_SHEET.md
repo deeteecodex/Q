@@ -25,6 +25,8 @@
   2. **Auto-appended `[Updated window]` snapshot** after left-clicks, `type_text(..., press_enter=True)`, and `focus_window` on multi-step turns (−1 API call/step).
   3. **Smart silent completion** skips the final narration call for simple single-action Hands commands (−1 API call/turn).
   4. **Deterministic 0-API-call `fast_path.py`** for unambiguous single commands (`scroll`, `swipe`, `press_key`, exact core app launch, `open YouTube/Google/Wikipedia and search X`) — falls straight back to the LLM if anything fails or is nuanced.
+- **Lazy-Loaded Playwright Deep Scraper (`scrape_page`)** — Auto-scrolls lazy sections, safely expands collapsed `<details>` / `[aria-expanded="false"]` / FAQ toggles (hard-blocking login/buy/delete/submit/cookie controls), formats HTML tables as Markdown, and closes Chromium immediately (**0 MB RAM at startup/idle**). Reuses cached `ms-playwright` Chromium (or system Chrome/Edge/Brave) and falls back to `read_window` on login-walled tabs.
+- **Screenshot-Invisible Floating Overlays (`capture_guard.py`)** — Uses Win32 `WDA_EXCLUDEFROMCAPTURE` (`0x11`) so the Dynamic Island, mitosis pills, aurora, toast, pull-lip, and ghost cursor stay crisp to human eyes while disappearing cleanly (no black box) from Snipping Tool, `mss`, OBS, Discord, and Zoom — with a live **Config → Hide Overlays from Screenshots** toggle (dock stays visible).
 - **~6 MB RAM / 0 MB VRAM Standby Watchdog** — `q_launcher.pyw` keeps Q completely unloaded (`Ctrl+Alt+Q` frees 100% of VRAM/model RAM for gaming) and relaunches it instantly on `Ctrl+Alt+Space`.
 
 ---
@@ -33,9 +35,9 @@
 
 | Metric | Value | Source |
 | --- | --- | --- |
-| Tracked Python files | **86** (`.py` / `.pyw`) | `git ls-files` |
-| Tracked Python lines | **26,460** | `git ls-files` |
-| Registered tools | **21** (19 function tools + hosted `web_search` / local `local_search` swap) | `tools/__init__.py` |
+| Tracked Python files | **89** (`.py` / `.pyw`) | `git ls-files` |
+| Tracked Python lines | **28,300** | `git ls-files` |
+| Registered tools | **22** (20 function tools + hosted `web_search` / local `local_search` swap) | `tools/__init__.py` |
 | Local Whisper STT latency | **0.45–0.56s** for 1.0–4.4s clips (CUDA `int8_float16`) | `logs/q_20261223_203002.log` |
 | Local Kokoro TTS startup | **~1.8s** | `logs/q_20261223_203002.log` |
 | `play_2048` solver throughput | **432 moves/sec** (sim to `1024` in `1.20s`) | Local benchmark |
@@ -63,15 +65,17 @@
 - `list_windows` / `focus_window` — Background window enumeration & switching
 - `new_tab_search` — Single-call browser search (defaults to Google, never YouTube unless explicitly requested)
 - `look_screen` — On-demand in-memory screenshot vision query (respects local vision privacy / `LLM_VISION=false`)
+- `scrape_page` — Lazy-loaded headless Playwright scraper (auto-scroll, safe FAQ/accordion expansion, Markdown tables, optional links, SSRF guard, 0 MB idle RAM)
 - `play_2048` — Local expectimax game solver + fast ghost cursor + 3-layer static-picture guard
 
 ### Ambient Windows 11 UI
-- GPU-accelerated **Direct3D 11 border aurora** (with CPU fallback)
+- GPU-accelerated **Direct3D 11 top-edge aurora skylight** (bell-curve bezel taper, idle/paused bubble clearing, CPU fallback)
+- **Screenshot-invisible floating overlays** (`capture_guard.py` / `WDA_EXCLUDEFROMCAPTURE`, live Config toggle)
 - **Dynamic Island** with voice/Hands/Circle/Pause controls, live tool chips, and hover cost/model readout
-- Mitosis **Split Pill** timers (`/timer 5m [label]`)
+- Mitosis **Split Pill** timers (`/timer 5m [label]`) and **Circle-to-Search `Full Screen` → `Save`** sweep-up action pill (saves lossless PNGs to Windows' native Screenshots folder)
 - Bottom-right **LinkToast** synced to pre-recorded `"here"` clip
-- Pull-down **Dock v2** (`Chat`, `Debug` live logs + embedded PowerShell, `Config` with live LLM hot-swap, `Spotify` GSMTC/API, `Gmail`, `GCal & Tasks`, `CTA` / `yt-dlp`, atomic `.env` `Keys` vault)
-- **Circle to Search** (draw around anything on screen for a high-detail cropped vision query)
+- Pull-down **Dock v2** (`Chat`, `Debug` live logs + embedded PowerShell, `Config` with live LLM hot-swap & screenshot toggle, `Spotify` GSMTC/API, `Gmail`, `GCal & Tasks`, `CTA` / `yt-dlp`, atomic `.env` `Keys` vault)
+- **Circle to Search** (mutes mic while circling/dragging, tight single-line drag bounds, live resizable crop box with zero Enter/double-click, voice auto-closes & updates Q's queued crop on every resize)
 - **Hold-to-talk Dictation** (local Whisper + optional local LLM cleanup, pasted into any focused box)
 
 ### Voice, Memory & Integrations
@@ -89,7 +93,7 @@
 > Local-first desktop voice & computer-use assistant for Windows 11. Zero screen streaming, bring your own model (Ollama, LM Studio, or OpenAI), local Whisper STT, free Kokoro TTS fallback, code-enforced safety gates, and a ghost cursor that plays 2048 locally at 432 moves/sec (sim).
 
 **Resume / Portfolio bullet:**  
-> Engineered **Q**, a 26k-LOC Windows 11 voice & computer-use assistant (PySide6, D3D11, `faster-whisper`, UIA) featuring hot-swappable OpenAI/Ollama/LM Studio backends, a transparent complexity-score model router, 0-API-call fast-paths with LLM fallback, Python-enforced confirmation gates, a turn-scoped click-through ghost cursor, and a local expectimax 2048 solver (432 moves/s simulated; 361 moves / 62.96s live in browser).
+> Engineered **Q**, a 28k-LOC Windows 11 voice & computer-use assistant (PySide6, D3D11, `faster-whisper`, UIA, Playwright) featuring hot-swappable OpenAI/Ollama/LM Studio backends, a transparent complexity-score model router, 0-API-call fast-paths with LLM fallback, Python-enforced confirmation gates, screenshot-invisible overlays (`WDA_EXCLUDEFROMCAPTURE`), a turn-scoped click-through ghost cursor, a lazy-loaded FAQ/table web scraper (0 MB idle RAM), and a local expectimax 2048 solver (432 moves/s simulated; 361 moves / 62.96s live in browser).
 
 ---
 

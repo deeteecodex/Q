@@ -284,6 +284,9 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
     return (
         f"Right now it is {clock} on my computer's clock. "
         "Use it when I ask about the date or time, and for words like today, tomorrow or yesterday. "
+        "When I ask you to scrape, extract, or read an entire web page (including scrolled sections or collapsed FAQs/accordions), "
+        "call scrape_page once (pass url=\"\" for the open browser tab) instead of looping scroll_window + read_window; "
+        "only fall back to read_window if it says the page is login-walled. "
         f"{window}"
         + mode_block
         + (f"\n\n{memory_block}" if memory_block else "")

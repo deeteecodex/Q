@@ -13,3 +13,5 @@ httpx>=0.27
 mss
 pywinauto
 pillow
+# Optional: enables tools/scrape_page.py (lazy-loaded, 0 MB idle RAM)
+playwright>=1.40

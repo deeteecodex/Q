@@ -59,7 +59,7 @@ from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
 import openai_costs
 import tools
-from tools import click_element, look_screen, play_2048, read_window
+from tools import click_element, look_screen, play_2048, read_window, scrape_page
 from tts import TtsWorker
 from turns import TurnManager
 from vad import VadWorker
@@ -210,7 +210,8 @@ def main() -> None:
         # turn goes to the gate instead of the brain. The island shows the question as a chip.
         brain.confirm_fn = gate.request
         look_screen.listening = lambda: island.listening   # hard gate: no screen capture while Q is paused
-        read_window.listening = lambda: island.listening   # hard gate: no window reading and no clicks while Q is paused (click_element uses this flag too)
+        read_window.listening = lambda: island.listening   # hard gate: no window reading and no clicks while Q is paused
+        scrape_page.listening = lambda: island.listening   # hard gate: no scraping while Q is paused (click_element uses this flag too)
         turns.interceptor = gate.try_answer
         turns.short_answer_mode = gate.waiting_for_answer
         gate.speak_requested.connect(tts.speak)
