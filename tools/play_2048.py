@@ -126,7 +126,9 @@ SCHEMA = {
                    "Supports classic 2048, modern play2048.co, dark-mode, and custom palettes using a fast local Python expectimax "
                    "solver + one-shot vision calibration only for unknown board themes/tile colors, plus Q's fast visual ghost cursor. "
                    "Refuses static images/screenshots of 2048 and stops immediately on Pause or focus change. "
-                   "Call this tool once instead of looping press_key manually.",
+                   "Call this tool once instead of looping press_key manually. "
+                   "ONLY call when I explicitly ask you to play or solve 2048 for me — for questions like "
+                   "'what does this 2048 say?', 'help me with this 2048', or 'what move should I make?', use look_screen instead.",
     "parameters": {
         "type": "object",
         "properties": {

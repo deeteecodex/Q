@@ -379,9 +379,10 @@ class CTAPanel(QWidget):
 
         def _worker() -> None:
             env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-            try:
-                r = subprocess.run(
-                    cmd,
+
+            def _exec(args: list[str]):
+                return subprocess.run(
+                    args,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -390,6 +391,14 @@ class CTAPanel(QWidget):
                     timeout=600,
                     creationflags=_CREATE_NO_WINDOW,
                 )
+
+            try:
+                r = _exec(cmd)
+                if r.returncode != 0 and "403" in ((r.stderr or "") + (r.stdout or "")):
+                    # YouTube occasionally rejects the default player client; retry once with alternate web clients.
+                    retry_cmd = [cmd[0], "--extractor-args", "youtube:player_client=web_safari,web"] + cmd[1:]
+                    print(f"[cta] HTTP 403 for {url}; retrying with web_safari/web client...")
+                    r = _exec(retry_cmd)
                 if r.returncode == 0:
                     self._status_msg.emit(f"Saved {fmt.upper()} to {_short_dir(target_dir)}", "#7ef2a6")
                 else:

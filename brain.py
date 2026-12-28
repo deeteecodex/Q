@@ -287,6 +287,9 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
         "When I ask you to scrape, extract, or read an entire web page (including scrolled sections or collapsed FAQs/accordions), "
         "call scrape_page once (pass url=\"\" for the open browser tab) instead of looping scroll_window + read_window; "
         "only fall back to read_window if it says the page is login-walled. "
+        "When I explicitly ask you to play or solve Wordle, call play_wordle once (runs a local entropy solver, no Hands mode needed). "
+        "For hints or questions about a game on screen (e.g. 'help me with this Wordle/2048', 'what does it say?', 'what move next?'), "
+        "use look_screen and advise verbally instead of auto-playing. "
         f"{window}"
         + mode_block
         + (f"\n\n{memory_block}" if memory_block else "")

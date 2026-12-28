@@ -143,7 +143,8 @@ wscript.exe run_q_launcher.vbs
 Because classic single-player browser and desktop games have small, deterministic rules, Q can hand control to **local Python solver plugins** instead of calling an LLM on every move — hitting grandmaster speed at **\$0 in API tokens**, while stopping immediately on Pause or focus change:
 
 - **`play_2048` (Done):** Works in both **browsers** (classic & redesigned `play2048.co`) and **desktop 2048 apps** — no Hands mode or approval needed. Uses a fast in-memory board detector (`mss` + `numpy`) + pure-Python **expectimax** solver with one-shot vision calibration only for unknown themes/tile colors (cached locally afterwards), sends arrow keys directly, and glides Q's non-blocking **ghost cursor** across the board on every move without hijacking your real mouse. Rejects image viewers/editors/wallpaper and runs a live probe move so a static screenshot/picture of 2048 never fools it.
-- **Planned:** Wordle (entropy solver), Minesweeper (constraint propagation), Sudoku (backtracking), Chrome Dino Runner (obstacle trigger), and Snake (BFS / Hamiltonian cycle).
+- **`play_wordle` (Done):** Pure-Python **Shannon information-entropy** solver (`2,305` offline words, `100/100` sim wins, `3.59` avg guesses) — no Hands mode or approval needed. Theme-agnostic edge-pair `6×5` detector works across **NYT Light**, **NYT Dark**, and **Colorblind** modes (`1 px` error on synthetic checks), supports mid-game resume (one-shot vision read for pre-filled rows), recovers from invalid-word rejections, glides the ghost cursor across each row, and blocks static pictures / focus loss / Pause.
+- **Planned:** Minesweeper (constraint propagation), Sudoku (backtracking), Chrome Dino Runner (obstacle trigger), and Snake (BFS / Hamiltonian cycle).
 
 *(Single-player classics only — never intended for multiplayer or anti-cheat games.)*
 
