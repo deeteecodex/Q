@@ -9,10 +9,10 @@ from __future__ import annotations
 
 from typing import Callable
 
-from . import play_2048, play_dino, play_minesweeper, play_sudoku, play_wordle
+from . import play_2048, play_dino, play_minesweeper, play_snake, play_sudoku, play_wordle
 
 PERMISSION = "safe"
-ABILITY = "auto-play live 2048, Wordle, Minesweeper, Sudoku, or Chrome Dino locally"
+ABILITY = "auto-play live 2048, Wordle, Minesweeper, Sudoku, Chrome Dino, or Snake locally"
 SILENT = True
 TERMINAL = False
 
@@ -22,6 +22,7 @@ _GAMES = {
     "minesweeper": play_minesweeper,
     "sudoku": play_sudoku,
     "dino": play_dino,
+    "snake": play_snake,
 }
 
 
@@ -44,7 +45,7 @@ SCHEMA = {
         "properties": {
             "game": {
                 "type": "string",
-                "enum": ["2048", "wordle", "minesweeper", "sudoku", "dino"],
+                "enum": ["2048", "wordle", "minesweeper", "sudoku", "dino", "snake"],
                 "description": "Which game is on screen.",
             },
             "visual_cursor": {

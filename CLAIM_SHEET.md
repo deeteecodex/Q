@@ -12,12 +12,13 @@
 - **Zero background screen streaming** — Unlike cloud computer-use agents that continuously stream your desktop video to remote servers, Q inspects the live Windows UI Automation (UIA) tree locally (element types, names, bounds only). Screenshots are captured **in memory only** when you explicitly ask (e.g. `look_screen`, Circle to Search) and **never saved to disk**.
 - **True Cloud + Local Coexistence** — Switch live between **OpenAI**, **Ollama** (`localhost:11434`), **LM Studio** (`127.0.0.1:1234`), or any OpenAI-compatible endpoint inside **Dock → Config → LLM Engine** with **zero restart**. Mix & match per role (e.g. cloud brain + free local memory curator/dictation cleanup/vision).
 - **No Lock-In on Voice Either** — Expressive **ElevenLabs** streaming TTS works alongside **both** cloud and local LLMs, with automatic fallback to **100% free local Kokoro** TTS (loads in **~1.8–5.4s** in logs) when offline, without a key, or at your monthly credit cap.
-- **Unified Local Game Solver (`play_game`)** — Plays live **2048**, **Wordle**, **Minesweeper**, **Classic 9×9 Sudoku**, and **Chrome Dino Runner** in browsers or desktop apps with **no Hands mode and no approval needed**, all wrapped in one compact enum tool schema (saving **~950 tokens/turn**):
+- **Unified Local Game Solver (`play_game`)** — Plays live **2048**, **Wordle**, **Minesweeper**, **Classic 9×9 Sudoku**, **Chrome Dino Runner**, and **Snake** in browsers or desktop apps with **no Hands mode and no approval needed**, all wrapped in one compact enum tool schema (saving **~950 tokens/turn**):
   - **`2048` (`play_2048.py`):** Pure-Python **expectimax** (**432 moves/sec** sim; **361 moves in 62.96s** live browser run) + one-shot vision calibration only for unseen tile palettes.
   - **`Wordle` (`play_wordle.py`):** Pure-Python **Shannon information-entropy** solver (`2,305` offline words, **100/100** sim wins, **3.59** avg guesses) + edge-pair `6×5` detector (Light/Dark/Colorblind).
   - **`Minesweeper` (`play_minesweeper.py`):** Constraint propagation + subset subtraction + exact connected-component CSP backtracking (**27/30** Beginner wins, **14/20** Intermediate wins in sim) for Classic, `minesweeper.online`, and Google Minesweeper.
   - **`Sudoku` (`play_sudoku.py`):** Bitmask MRV + constraint-propagation backtracking (**0.19 ms** Classic, **1.08 ms** AI Escargot, **44.96 ms** hard 17-clue) with hybrid one-shot vision read + offline PIL multi-font fallback (`38/38` filled-mask accuracy on live `sudoku.com` & NYT screenshots), hardware scan-code keyboard input, and Killer Sudoku / Game Over modal refusal guards.
   - **`Chrome Dino` (`play_dino.py`):** Live **TTI velocity-tracking** player (`0.5–1.3 ms/frame`, non-blocking jump/duck/fast-drop, 100% keyboard-only, day↔night inversion immune, auto-start/restart). Live `brave://dino` run: **`32.8s`, `24 jumps`, `6 ducks`, `score 415`, `peak vx = 891 px/s`**.
+  - **`Snake` (`play_snake.py`):** Strict **BFS shortest-path + virtual tail-safety + tail-chasing stall** solver (`rect err=0 px` on `17×15` Google Snake, `69/100` sim peak on `10×10`). Live Google Snake run: **`25` apples / `82` turns / length `28`** (stopped cleanly on window switch).
   - **3-layer anti-fake guard** on every game (rejects image viewers/editors/wallpaper/static image tabs, runs a live single-cell/board/animation response probe, stops on Pause / focus loss / mouse movement).
 - **Turn-Scoped Seamless Ghost Cursor** — Click-through, transparent overlay dart that **never steals focus or hijacks your real mouse**. Emerges from the Dynamic Island once, stays parked with a 30 Hz breathing pulse between LLM rounds, **auto-chains** across multi-step hops with no blink, and glides non-blockingly at high speed across 2048 boards using a locked window rect to prevent Windows DWM jitter.
 - **Measured Local Speech Speed (Parakeet v2)** — Local `nvidia/parakeet-tdt-0.6b-v2` (ONNX `fp16` via `onnx-asr` + `onnxruntime-gpu==1.26.0`, `ORT_ENABLE_BASIC`) on RTX 3050 CUDA loads in **3.4–4.9s** and transcribes **1.2–4.5s of audio in 0.12–0.34s** (zero vocab hints, auto CPU fallback; Whisper completely removed).
@@ -38,7 +39,7 @@
 
 | Metric | Value | Source |
 | --- | --- | --- |
-| Tracked Python files | **95** (`.py` / `.pyw`) | Working tree count |
+| Tracked Python files | **96** (`.py` / `.pyw`) | Working tree count |
 | Tracked Python lines | **27,588** | Working tree count |
 | Registered tools | **22** (**21** active OpenAI schemas + `LOCAL_ONLY` `local_search`) | `tools/__init__.py` |
 | Tool schema overhead | **11,507 chars (~2,876 tok)** — **−39.1%** after `play_game` merge + compact trims | Live measurement |
@@ -50,6 +51,7 @@
 | `play_minesweeper` sim wins | **27/30** Beginner (`9×9/10`), **14/20** Intermediate (`16×16/40`) | Local benchmark |
 | `play_sudoku` solve speed | **0.19 ms** Classic, **1.08 ms** AI Escargot, **44.96 ms** 17-clue | Local benchmark |
 | `play_dino` live browser run | **32.8s, 24 jumps, 6 ducks, score 415 (`peak vx=891 px/s`)** | Live `brave://dino` run |
+| `play_snake` live browser run | **25 apples, 82 turns, length 28** (Google Snake, stopped on focus switch) | `logs/q_20261229_200216.log` |
 | Watchdog launcher footprint | **~6 MB RAM, 0 MB VRAM, 0% CPU** | `q_launcher.pyw` |
 | Ghost cursor flight / idle rate | **120 Hz** active (`8 ms` timer) / **30 Hz** parked (`33 ms` timer) | `ghost_cursor.py` |
 | Hands mode agent loop cap | **20 rounds** (`12` in standard mode) | `brain.py` |
@@ -74,7 +76,7 @@
 - `new_tab_search` — Single-call browser search (defaults to Google, never YouTube unless explicitly requested)
 - `look_screen` — On-demand in-memory screenshot vision query (respects local vision privacy / `LLM_VISION=false`)
 - `scrape_page` — Lazy-loaded headless Playwright scraper (auto-scroll, safe FAQ/accordion expansion, Markdown tables, optional links, SSRF guard, 0 MB idle RAM)
-- `play_game` — Unified local solver for **2048**, **Wordle**, **Minesweeper**, **Classic 9×9 Sudoku**, and **Chrome Dino** + fast ghost cursor + 3-layer static-picture guard
+- `play_game` — Unified local solver for **2048**, **Wordle**, **Minesweeper**, **Classic 9×9 Sudoku**, **Chrome Dino**, and **Snake** + fast ghost cursor + 3-layer static-picture guard
 
 ### Ambient Windows 11 UI
 - GPU-accelerated **Direct3D 11 top-edge aurora skylight** (bell-curve bezel taper, idle/paused bubble clearing, CPU fallback)
@@ -98,15 +100,15 @@
 ## Ready-to-Use Pitch Lines
 
 **Short (X / GitHub tagline):**  
-> Local-first desktop voice & computer-use assistant for Windows 11. Zero screen streaming, bring your own model (Ollama, LM Studio, or OpenAI), local NVIDIA Parakeet STT (~0.12–0.34s), free Kokoro TTS fallback, code-enforced safety gates, and a ghost cursor that plays 2048, Wordle, Minesweeper, Sudoku, and Chrome Dino locally.
+> Local-first desktop voice & computer-use assistant for Windows 11. Zero screen streaming, bring your own model (Ollama, LM Studio, or OpenAI), local NVIDIA Parakeet STT (~0.12–0.34s), free Kokoro TTS fallback, code-enforced safety gates, and 6 zero-LLM local game solvers (2048, Wordle, Minesweeper, Sudoku, Chrome Dino, Snake).
 
 **Resume / Portfolio bullet:**  
-> Engineered **Q**, a 28k-LOC Windows 11 voice & computer-use assistant (PySide6, D3D11, `onnx-asr`/Parakeet v2, UIA, Playwright) featuring hot-swappable OpenAI/Ollama/LM Studio backends, a transparent complexity-score model router, 0-API-call fast-paths with LLM fallback, Python-enforced confirmation gates, screenshot-invisible overlays (`WDA_EXCLUDEFROMCAPTURE`), a turn-scoped click-through ghost cursor, a lazy-loaded FAQ/table web scraper (0 MB idle RAM), and 5 local game solvers (2048, Wordle, Minesweeper, Sudoku, Chrome Dino).
+> Engineered **Q**, a 28k+ LOC Windows 11 voice & computer-use assistant (PySide6, D3D11, `onnx-asr`/Parakeet v2, UIA, Playwright) featuring hot-swappable OpenAI/Ollama/LM Studio backends, a transparent complexity-score model router, 0-API-call fast-paths with LLM fallback, Python-enforced confirmation gates, screenshot-invisible overlays (`WDA_EXCLUDEFROMCAPTURE`), a turn-scoped click-through ghost cursor, a lazy-loaded FAQ/table web scraper (0 MB idle RAM), and 6 local game solvers (2048, Wordle, Minesweeper, Sudoku, Chrome Dino, Snake).
 
 ---
 
 ## Honest Scope Notes (Avoid Overclaiming)
 - **Windows 11 primary** (uses UIA, Win32, D3D11, `Get-StartApps`, GSMTC).
-- **5 game solvers are built** (`2048`, `Wordle`, `Minesweeper`, `Classic 9×9 Sudoku`, `Chrome Dino Runner` — Killer Sudoku and Snake are not yet built).
+- **All 6 roadmap game solvers are built** (`2048`, `Wordle`, `Minesweeper`, `Classic 9×9 Sudoku`, `Chrome Dino Runner`, `Snake` — Killer Sudoku is not yet built).
 - **Local tool-calling quality depends on model size:** 7B–14B+ tool-calling models handle multi-step Hands mode best; 3B–4B models shine for chat, dictation cleanup, and memory curation.
 - **On OpenAI mode**, explicit on-demand `look_screen` / Circle to Search / unseen-tile calibration sends an in-memory JPEG to OpenAI (point `LLM_PROVIDER` or `VISION_PROVIDER` to local Ollama to keep images 100% local).

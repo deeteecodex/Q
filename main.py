@@ -1001,8 +1001,15 @@ def main() -> None:
     island.enable_welcome(True)            # dismiss returns to the liquid-glass greeting pill; Ctrl+Alt+Q quits it all
     island.enter_welcome()                 # show immediately on startup so I know Q is running (no Aurora, no mic)
 
-    stt.start()                            # begin loading Whisper in the background
-    tts.start()                            # ...and Kokoro
+    # Stagger heavy CUDA model load until after the welcome pill finishes animating in (mic is off during welcome).
+    # Prevents ORT CUDA init from freezing the intro animation or starving Kokoro's fast ~1.1s CPU load.
+    _stt_started = [False]
+    def _start_stt() -> None:
+        if not _stt_started[0]:
+            _stt_started[0] = True
+            stt.start()
+    QTimer.singleShot(1200, _start_stt)
+    tts.start()                            # Kokoro (CPU, ~1.1s) loads cleanly first without contention
     if brain is not None:
         brain.start()                      # ...and the API client
     hotkeys.start()

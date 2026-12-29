@@ -77,6 +77,9 @@ def _make_session_options() -> ort.SessionOptions:
     # Extended/all fusion corrupts Parakeet fp16 activations on CUDAExecutionProvider (blanks / <unk>).
     # ORT_ENABLE_BASIC stays exact, loads in ~2s, and runs ~100ms per utterance on RTX 3050.
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    # Keep CPU threads modest so ORT doesn't starve Qt's 60 Hz island or PortAudio's mic callback.
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
     opts.log_severity_level = 3  # errors only (suppresses harmless Memcpy/ScatterND warnings)
     return opts
 
