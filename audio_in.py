@@ -135,6 +135,19 @@ class MicListener(QObject):
             print(f"[mic] error while stopping: {exc}")
         self.level_changed.emit(0.0)   # let the glow settle
 
+    def reopen_stream(self) -> None:
+        """Close and re-open the mic stream onto the current Windows default input (if currently active)."""
+        was_open = self._stream is not None
+        self._stop_stream()
+        if was_open:
+            self.start()
+
+    def close_stream(self) -> bool:
+        """Close the mic stream temporarily for PortAudio re-init. Returns True if it was open."""
+        was_open = self._stream is not None
+        self._stop_stream()
+        return was_open
+
     def stop(self) -> None:
         with self._ctl_cond:
             self._ctl_quit = True

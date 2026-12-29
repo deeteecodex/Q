@@ -1,11 +1,10 @@
-"""Helper for running Whisper on an NVIDIA GPU under Windows.
+"""Helper for running ONNX Runtime (Parakeet STT) on an NVIDIA GPU under Windows.
 
-CTranslate2 (the engine inside faster-whisper) needs two NVIDIA libraries at
-runtime: cuBLAS 12 and cuDNN 9. The pip packages `nvidia-cublas-cu12` and
-`nvidia-cudnn-cu12` put their .dll files inside site-packages, but Windows
+ONNX Runtime GPU needs NVIDIA CUDA 12 / cuDNN 9 libraries at runtime. The pip
+packages `nvidia-*-cu12` put their .dll files inside site-packages, but Windows
 does not look there by default. This points Windows at them.
 
-Call add_nvidia_dll_dirs() BEFORE importing faster_whisper.
+Call add_nvidia_dll_dirs() BEFORE importing onnxruntime.
 """
 
 import importlib.util
@@ -19,7 +18,7 @@ def add_nvidia_dll_dirs() -> list[str]:
     if os.name != "nt":
         return added                       # only needed on Windows
 
-    for pkg in ("nvidia.cublas", "nvidia.cudnn"):
+    for pkg in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cufft", "nvidia.cuda_runtime", "nvidia.cuda_nvrtc", "nvidia.nvjitlink"):
         try:
             spec = importlib.util.find_spec(pkg)
         except ModuleNotFoundError:        # the `nvidia` package isn't installed at all

@@ -18,15 +18,15 @@ TERMINAL = False                         # keep the loop open so Q can chain fur
 SCHEMA = {
     "type": "function",
     "name": "context_action",
-    "description": "Right-click ONE item in the focused window (from read_window) and click an action from its live context menu "
-                   "in a single step — e.g. action='Delete', 'Copy', 'Cut', 'Rename', 'Properties', 'Copy as path', 'Reload', 'Inspect'. "
-                   "Use this whenever I ask to delete, copy, cut, rename, share, inspect, or check properties of a file or item on screen. "
-                   "NEVER left-click a file with click_element when I asked to delete/copy/rename it. Call read_window first in the same turn.",
+    "description": (
+        "Right-click an item (from latest read_window) and pick a context menu action "
+        "(e.g. Delete, Copy, Cut, Rename, Properties, Inspect). Never left-click files to delete/copy/rename."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
-            "element_id": {"type": "integer", "description": "The id of the item to right-click, from the latest read_window result."},
-            "action": {"type": "string", "description": "The context menu item to choose, e.g. 'Delete', 'Copy', 'Rename', 'Properties', 'Inspect'."},
+            "element_id": {"type": "integer", "description": "Id from latest read_window."},
+            "action": {"type": "string", "description": "Menu item name."},
         },
         "required": ["element_id", "action"],
         "additionalProperties": False,

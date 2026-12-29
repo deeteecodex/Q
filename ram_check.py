@@ -61,12 +61,13 @@ SileroVAD(16000)
 step("Silero VAD")
 
 import stt                                            # noqa: E402  (sets HF_HOME + CUDA dll dirs)
-from faster_whisper import WhisperModel               # noqa: E402
+import onnxruntime as ort                             # noqa: E402
+ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
 t0 = time.perf_counter()
-model = WhisperModel(stt.WHISPER_MODEL, device=stt.DEVICE, compute_type=stt.COMPUTE_TYPE)
-step(f"Whisper loaded ({time.perf_counter() - t0:.0f}s)")
-list(model.transcribe(np.zeros(16000, dtype=np.float32), language="en")[0])
-step("Whisper warm-up run")
+model = stt._load_parakeet(["CUDAExecutionProvider", "CPUExecutionProvider"])
+step(f"Parakeet loaded ({time.perf_counter() - t0:.0f}s)")
+model.recognize(np.zeros(16000, dtype=np.float32), sample_rate=16000)
+step("Parakeet warm-up run")
 
 from kokoro_onnx import Kokoro                        # noqa: E402
 import tts                                            # noqa: E402

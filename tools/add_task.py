@@ -16,31 +16,14 @@ ABILITY = "add a task or reminder to Google Tasks"
 SCHEMA = {
     "type": "function",
     "name": "add_task",
-    "description": (
-        "Add a task or reminder to my Google Tasks list. Use whenever I ask to add, create, "
-        "or set a task, todo, or reminder — whether from Chat, Voice, or the GCal & Tasks box. "
-        "Extract ONLY the clean task title (never include greetings like 'Yo' or phrases like "
-        "'add a task at 11PM')."
-    ),
+    "description": "Add a task/reminder to Google Tasks. Use a clean task title only (strip greetings/time words).",
     "parameters": {
         "type": "object",
         "properties": {
-            "title": {
-                "type": "string",
-                "description": "Short, clean task title only (e.g. 'Work', 'Chemistry homework', 'Call Mom').",
-            },
-            "due_date": {
-                "type": "string",
-                "description": "Due date in YYYY-MM-DD format (use today's date from the clock if not specified).",
-            },
-            "time_24h": {
-                "type": "string",
-                "description": "Optional time in 24-hour HH:MM format (e.g. '23:00' for 11 PM, '00:00' for 12 AM), or '' if no time given.",
-            },
-            "notes": {
-                "type": "string",
-                "description": "Optional extra notes ('' if none).",
-            },
+            "title": {"type": "string", "description": "Clean task title."},
+            "due_date": {"type": "string", "description": "YYYY-MM-DD (today if omitted)."},
+            "time_24h": {"type": "string", "description": "HH:MM 24h or ''."},
+            "notes": {"type": "string", "description": "Extra notes or ''."},
         },
         "required": ["title", "due_date", "time_24h", "notes"],
         "additionalProperties": False,

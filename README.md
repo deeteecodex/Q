@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/91133b8b-17f2-4aa4-a728-38a3c7a50661
   - **Cloud:** OpenAI Responses API (`gpt-6-luna` / `gpt-6.1-terra` hybrid routing with prompt caching intact).
   - **Mix & match:** Keep a cloud model for the main brain while offloading memory curation and dictation cleanup to a free local model via `.env`.
 - **Voice that coexists with local models:**
-  - **STT:** Local `faster-whisper` (`distil-large-v3`) on GPU + Silero VAD + hallucination filtering.
+  - **STT:** Local `nvidia/parakeet-tdt-0.6b-v2` (ONNX `fp16` via `onnx-asr` + `onnxruntime-gpu`) on GPU + Silero VAD.
   - **TTS:** Expressive **ElevenLabs** (works seamlessly alongside local LLMs!) with automatic free local **Kokoro** fallback when offline, without a key, or at your monthly credit cap.
 - **Eyes & Hands desktop control:** Multi-step agent loop with a visible ghost cursor, dynamic Start Menu app launcher, background window switching, scrolling, allow-listed **`press_key`** (arrow keys, WASD, navigation/game keys), smooth **`swipe`** drag gestures (distinct from mouse-wheel scrolling), context-menu actions, and a spoken **ConfirmGate** before risky actions.
 - **Smart hybrid routing:** One-call tasks like `"Open YouTube and search for Eminem"` stay on the fast model (`gpt-6-luna`), while genuinely multi-step commands escalate to the smart model (`gpt-6.1-terra`). Local backends stay on a single loaded model unless you optionally set `LLM_SMART_MODEL`.
@@ -144,7 +144,9 @@ Because classic single-player browser and desktop games have small, deterministi
 
 - **`play_2048` (Done):** Works in both **browsers** (classic & redesigned `play2048.co`) and **desktop 2048 apps** — no Hands mode or approval needed. Uses a fast in-memory board detector (`mss` + `numpy`) + pure-Python **expectimax** solver with one-shot vision calibration only for unknown themes/tile colors (cached locally afterwards), sends arrow keys directly, and glides Q's non-blocking **ghost cursor** across the board on every move without hijacking your real mouse. Rejects image viewers/editors/wallpaper and runs a live probe move so a static screenshot/picture of 2048 never fools it.
 - **`play_wordle` (Done):** Pure-Python **Shannon information-entropy** solver (`2,305` offline words, `100/100` sim wins, `3.59` avg guesses) — no Hands mode or approval needed. Theme-agnostic edge-pair `6×5` detector works across **NYT Light**, **NYT Dark**, and **Colorblind** modes (`1 px` error on synthetic checks), supports mid-game resume (one-shot vision read for pre-filled rows), recovers from invalid-word rejections, glides the ghost cursor across each row, and blocks static pictures / focus loss / Pause.
-- **Planned:** Minesweeper (constraint propagation), Sudoku (backtracking), Chrome Dino Runner (obstacle trigger), and Snake (BFS / Hamiltonian cycle).
+- **`play_minesweeper` (Done):** Pure-Python **constraint propagation + subset subtraction + exact connected-component CSP backtracking** solver (no Hands mode or approval needed). Supports **Classic Windows / `minesweeperonline.com`**, **`minesweeper.online`**, and **Google Minesweeper** green/tan checkerboard grids with local `1–8` color/digit classification, automatic right-click mine flagging, non-blocking ghost cursor glides, and 3-layer static-picture / focus-loss / Pause guards.
+- **`play_sudoku` (Done):** Pure-Python **bitmask MRV + constraint-propagation backtracking** solver (no Hands mode or approval needed). Theme-agnostic `10×10` lattice detector, local filled-cell verification (ignores highlights & corner notes), hybrid one-shot vision reader with automatic offline PIL multi-font template fallback, click-and-type input across browser/desktop clones, non-blocking ghost cursor glides, and 3-layer static-picture / focus-loss / Pause guards.
+- **Planned:** Chrome Dino Runner (obstacle trigger) and Snake (BFS / Hamiltonian cycle).
 
 *(Single-player classics only — never intended for multiplayer or anti-cheat games.)*
 
@@ -153,7 +155,7 @@ Because classic single-player browser and desktop games have small, deterministi
 ## Architecture
 
 ```text
-Mic (PortAudio) -> Silero VAD -> faster-whisper (local GPU) -> TurnManager
+Mic (PortAudio) -> Silero VAD -> Parakeet TDT 0.6B v2 (local GPU) -> TurnManager
    -> BrainWorker (llm_backend.py: OpenAI Responses OR Ollama/OpenAI-compat Chat Completions)
       -> tools/ (UIA Eyes & Hands, dynamic app launcher, Google tools, local/hosted web search)
       -> ConfirmGate (spoken yes/no for risky actions)

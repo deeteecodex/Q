@@ -16,15 +16,12 @@ DIST_MAP = {"small": 2, "medium": 5, "large": 10}
 SCHEMA = {
     "type": "function",
     "name": "scroll_window",
-    "description": "Scroll the currently focused window up, down, or to the top or bottom. "
-                   "No confirmation needed and do not call read_window first. Use 'small' for a little bit, 'medium' "
-                   "for a normal scroll, 'large' for a big jump, or direction 'top'/'bottom' to jump all the way to "
-                   "the very start/end.",
+    "description": "Scroll the focused window (up/down by small/medium/large, or jump top/bottom). No read_window needed.",
     "parameters": {
         "type": "object",
         "properties": {
-            "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Which way to scroll."},
-            "amount": {"type": "string", "enum": ["small", "medium", "large"], "description": "How far to scroll (used for up/down)."},
+            "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Direction."},
+            "amount": {"type": "string", "enum": ["small", "medium", "large"], "description": "Scroll step (up/down)."},
         },
         "required": ["direction", "amount"],
         "additionalProperties": False,

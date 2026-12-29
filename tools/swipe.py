@@ -35,14 +35,12 @@ EDGE_MARGIN = 24
 SCHEMA = {
     "type": "function",
     "name": "swipe",
-    "description": "Perform a smooth left-button drag/swipe gesture across the center of the focused window (up, down, left, right). "
-                   "Use this for touch-style games (like 2048), image carousels, sliders, card decks, or panning — NOT for ordinary "
-                   "webpage scrolling (use scroll_window for mouse-wheel scrolling).",
+    "description": "Smooth left-drag gesture across the focused window (carousels, sliders, panning, touch games — not wheel scrolling).",
     "parameters": {
         "type": "object",
         "properties": {
-            "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Which way to swipe/drag."},
-            "distance": {"type": "string", "enum": ["short", "medium", "long"], "description": "How far to drag across the window."},
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Direction."},
+            "distance": {"type": "string", "enum": ["short", "medium", "long"], "description": "Drag length."},
         },
         "required": ["direction", "distance"],
         "additionalProperties": False,

@@ -343,12 +343,16 @@ class SfxPlayer:
             print(f"[sfx] could not open the output stream: {exc!r}")
 
     def stop(self) -> None:
-        if self._stream is not None:
+        st, self._stream = self._stream, None
+        if st is not None:
             try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+                st.stop()
+            except Exception:
+                pass
+            try:
+                st.close()
+            except Exception:
+                pass
 
     def play(self, name: str, gain: float = 1.0, delay: float = 0.0) -> None:
         if not self.enabled or self._stream is None or name not in self.sounds:

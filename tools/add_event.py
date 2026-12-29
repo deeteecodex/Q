@@ -10,30 +10,14 @@ ABILITY = "create an event on Google Calendar"
 SCHEMA = {
     "type": "function",
     "name": "add_event",
-    "description": (
-        "Book an event or time block on my primary Google Calendar. Use whenever I ask to "
-        "schedule, book, or block time for an event or meeting (use add_task for simple todos/tasks). "
-        "Extract ONLY the clean event title."
-    ),
+    "description": "Book an event on Google Calendar (use add_task for simple todos). Clean title only.",
     "parameters": {
         "type": "object",
         "properties": {
-            "title": {
-                "type": "string",
-                "description": "Short, clean event title (e.g. 'Physics study', 'Dentist').",
-            },
-            "start_iso": {
-                "type": "string",
-                "description": "Start local datetime in YYYY-MM-DDTHH:MM:00 format.",
-            },
-            "duration_minutes": {
-                "type": "integer",
-                "description": "Event duration in minutes (default 60 if not specified; 15 to 720).",
-            },
-            "notes": {
-                "type": "string",
-                "description": "Optional description/notes ('' if none).",
-            },
+            "title": {"type": "string", "description": "Clean event title."},
+            "start_iso": {"type": "string", "description": "Local YYYY-MM-DDTHH:MM:00."},
+            "duration_minutes": {"type": "integer", "description": "Minutes (15-720; default 60)."},
+            "notes": {"type": "string", "description": "Notes or ''."},
         },
         "required": ["title", "start_iso", "duration_minutes", "notes"],
         "additionalProperties": False,

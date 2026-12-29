@@ -59,7 +59,7 @@ from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
 import openai_costs
 import tools
-from tools import click_element, look_screen, play_2048, play_wordle, read_window, scrape_page
+from tools import click_element, look_screen, play_game, read_window, scrape_page
 from tts import TtsWorker
 from turns import TurnManager
 from vad import VadWorker
@@ -154,8 +154,7 @@ def main() -> None:
     dock.season_changed.connect(lip.set_season_override)
     click_element.fly = ghost.fly_blocking # blocks the brain thread until the cursor lands, then the real press fires
     click_element.sound = sfx.play         # the click sound plays at the landing
-    play_2048.swipe_visual = ghost.swipe_async  # non-blocking fast ghost-cursor glide during local 2048 play
-    play_wordle.swipe_visual = ghost.swipe_async  # non-blocking row sweep during local Wordle play
+    play_game.set_swipe_visual(ghost.swipe_async)  # non-blocking ghost-cursor glide during local game play
     mic = MicListener(MIC_DEVICE, blocks)
     vad = VadWorker(blocks)
     stt = SttWorker()
@@ -177,6 +176,43 @@ def main() -> None:
     mic.error.connect(lambda msg: island.show_device_banner(msg, "#FF6161", 5000))
     audio_watcher = AudioDeviceWatcher(poll_s=1.5)
     audio_watcher.device_changed.connect(lambda msg, col: island.show_device_banner(msg, col, 5000))
+
+    # Hot-swap PortAudio streams onto the new Windows default speaker/mic on headphone plug/unplug.
+    # Debounced so simultaneous mic+speaker changes trigger ONE clean stop -> re-init -> reopen cycle.
+    _audio_reset_lock = threading.Lock()
+    _audio_reset_timer = QTimer()
+    _audio_reset_timer.setSingleShot(True)
+    _audio_reset_timer.setInterval(600)
+
+    def _rebind_audio_streams() -> None:
+        def _worker() -> None:
+            if not _audio_reset_lock.acquire(blocking=False):
+                return
+            try:
+                import sounddevice as _sd
+                mic_was_open = mic.close_stream()
+                tts.close_stream()
+                sfx.stop()
+                try:
+                    _sd._terminate()
+                    _sd._initialize()
+                except Exception as exc:
+                    print(f"[audio] PortAudio re-init failed: {exc}")
+                tts.open_stream()
+                if SFX_ENABLED:
+                    sfx.start()
+                if mic_was_open:
+                    mic.start()
+                print("[audio] rebound mic/tts/sfx streams to current Windows default device")
+            except Exception as exc:
+                print(f"[audio] stream rebind error: {exc!r}")
+            finally:
+                _audio_reset_lock.release()
+
+        threading.Thread(target=_worker, name="audio-rebind", daemon=True).start()
+
+    _audio_reset_timer.timeout.connect(_rebind_audio_streams)
+    audio_watcher.device_changed.connect(lambda _msg, _col: _audio_reset_timer.start())
 
     # What the VAD hears, then hand each finished utterance to Whisper.
     vad.speech_started.connect(lambda: print("[vad] speech started"))

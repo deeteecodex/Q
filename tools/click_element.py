@@ -54,16 +54,15 @@ sound = lambda name: None                # noqa: E731
 SCHEMA = {
     "type": "function",
     "name": "click_element",
-    "description": "Press or right-click ONE button, link, tab, shortcut tile or other control in the window I am using, by its id from read_window. "
-                   "Use button='left' normally, or button='right' to open a context menu. In File Explorer, do NOT left-click a file to delete it "
-                   "(that opens the file): right-click it for the menu, or click the toolbar Delete button once selected. "
-                   "Call read_window first in the same turn (ids from an earlier turn are stale). I am asked out loud before it runs, so do not announce "
-                   "it or ask me yourself. If it is refused or cancelled, say so and do not try again unless I ask.",
+    "description": (
+        "Click or right-click one UI element by id from latest read_window. "
+        "Never left-click a file to delete it (use context_action). Do not announce before confirmation."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
-            "element_id": {"type": "integer", "description": "The id of the element, from the latest read_window result."},
-            "button": {"type": "string", "enum": ["left", "right"], "description": "Use 'left' normally, or 'right' to open a context menu."},
+            "element_id": {"type": "integer", "description": "Id from latest read_window."},
+            "button": {"type": "string", "enum": ["left", "right"], "description": "'left' or 'right'."},
         },
         "required": ["element_id", "button"],
         "additionalProperties": False,

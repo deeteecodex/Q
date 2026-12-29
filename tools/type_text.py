@@ -46,17 +46,16 @@ COMMENT_CHAT_FIELD_RE = re.compile(
 SCHEMA = {
     "type": "function",
     "name": "type_text",
-    "description": "Type text into ONE input box, search bar, ComboBox or editor in the focused window, by its id from "
-                   "read_window (call read_window first in the same turn). Works for Edit, ComboBox (like YouTube's "
-                   "'Search'), and Document controls. Set press_enter=true to submit a search or form after typing, or "
-                   "false to just type the text. For searching YouTube/Google/Wikipedia in a new tab of Brave, prefer "
-                   "new_tab_search instead. I am asked before it runs, so do not announce it.",
+    "description": (
+        "Type into one Edit/ComboBox/Document control by id from latest read_window. "
+        "Prefer new_tab_search for new-tab web searches. Do not announce before confirmation."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
-            "element_id": {"type": "integer", "description": "The id of the text box/field from the latest read_window result."},
-            "text": {"type": "string", "description": "The exact text to type into the box."},
-            "press_enter": {"type": "boolean", "description": "True to press Enter after typing (e.g. submit search), false to just type."},
+            "element_id": {"type": "integer", "description": "Id from latest read_window."},
+            "text": {"type": "string", "description": "Text to type."},
+            "press_enter": {"type": "boolean", "description": "Press Enter after typing."},
         },
         "required": ["element_id", "text", "press_enter"],
         "additionalProperties": False,

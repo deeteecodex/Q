@@ -66,15 +66,12 @@ ALLOWED_ENUM = [
 SCHEMA = {
     "type": "function",
     "name": "press_key",
-    "description": "Press one allow-listed keyboard key in the currently focused window (e.g. arrow keys for 2048/games/slides, "
-                   "WASD, Enter, Space, Escape, Tab, Backspace, Home/End, Page Up/Down). No confirmation needed. "
-                   "For typing words into a box use type_text; for dragging across the screen use swipe; "
-                   "for mouse-wheel scrolling use scroll_window. No dangerous shortcuts or Delete key allowed.",
+    "description": "Press an allow-listed key in the focused window (arrows, WASD, Enter, Space, Esc, Tab, Home/End, PageUp/Down). No shortcuts/Delete.",
     "parameters": {
         "type": "object",
         "properties": {
-            "key": {"type": "string", "enum": ALLOWED_ENUM, "description": "Which key to press."},
-            "repeat": {"type": "integer", "description": "How many times to press the key (1 to 10; usually 1)."},
+            "key": {"type": "string", "enum": ALLOWED_ENUM, "description": "Key name."},
+            "repeat": {"type": "integer", "description": "1-10 (usually 1)."},
         },
         "required": ["key", "repeat"],
         "additionalProperties": False,

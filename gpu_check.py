@@ -1,8 +1,8 @@
-"""GPU check for Whisper. Run this BEFORE switching Q to the GPU.
+"""GPU check for Parakeet STT (onnx-asr + ONNX Runtime GPU).
 
-Why a separate script: if an NVIDIA library is missing, the process can die
-abruptly with a message about a .dll instead of raising a normal Python error.
-Better to find that out here than inside Q. Each step prints what it tests.
+Why a separate script: if an NVIDIA library is missing, the process can fail
+loading CUDA DLLs instead of raising a normal Python error. Better to find that
+out here than inside Q. Each step prints what it tests.
 
 Run:  python gpu_check.py
 """
@@ -17,10 +17,11 @@ os.environ["HF_HOME"] = str(Path(__file__).parent / "models" / "hf")
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
 from gpu_setup import add_nvidia_dll_dirs
+import stt
 
-# ---- Settings to test: the same three Q will use ---------------------
-MODEL = "distil-large-v3"      # English-only distilled large model
-COMPUTE_TYPE = "int8_float16"  # small VRAM footprint on an RTX 3050
+# ---- Settings to test: the same ones Q uses ------------------------------
+MODEL = stt.STT_MODEL
+QUANTIZATION = stt.STT_QUANTIZATION
 # --------------------------------------------------------------------------
 
 
@@ -34,21 +35,20 @@ def vram_used() -> str:
 
 print("1) Registering NVIDIA DLL folders from pip packages...")
 added = add_nvidia_dll_dirs()
-print("   added:", added if added else "NOTHING (are nvidia-cublas-cu12 / nvidia-cudnn-cu12 installed?)")
+print("   added:", len(added), "dirs" if added else "NOTHING (are nvidia-*-cu12 packages installed?)")
 
-import ctranslate2
 import numpy as np
-from faster_whisper import WhisperModel
+import onnxruntime as ort
 
-print("2) Asking CTranslate2 about your GPU...")
-print("   CUDA devices found:", ctranslate2.get_cuda_device_count())
-if ctranslate2.get_cuda_device_count() > 0:
-    print("   supported compute types:", sorted(ctranslate2.get_supported_compute_types("cuda")))
+print("2) Asking ONNX Runtime about your GPU...")
+print("   ORT version:", ort.__version__)
+print("   providers:", ort.get_available_providers())
+ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
 
-print(f"3) Loading '{MODEL}' on the GPU ({COMPUTE_TYPE})... first run downloads ~1.5 GB to models/hf")
+print(f"3) Loading '{MODEL}' ({QUANTIZATION or 'default'}) on CUDA... (models/hf)")
 print("   VRAM before:", vram_used())
 t0 = time.perf_counter()
-model = WhisperModel(MODEL, device="cuda", compute_type=COMPUTE_TYPE)
+model = stt._load_parakeet(["CUDAExecutionProvider", "CPUExecutionProvider"])
 print(f"   loaded in {time.perf_counter() - t0:.1f}s")
 print("   VRAM after: ", vram_used())
 
@@ -56,9 +56,7 @@ print("4) Transcribing 3 seconds of silence, twice (first run includes warm-up).
 audio = np.zeros(16_000 * 3, dtype=np.float32)
 for attempt in (1, 2):
     t0 = time.perf_counter()
-    segments, _info = model.transcribe(audio, language="en")
-    list(segments)   # the work happens while looping over the generator
-    print(f"   run {attempt}: {time.perf_counter() - t0:.2f}s")
+    out = model.recognize(audio, sample_rate=16_000)
+    print(f"   run {attempt}: {time.perf_counter() - t0:.2f}s -> {out!r}")
 
-print("\nIf you got here with no crash, the GPU path works.")
-print("Compare run 2 to your CPU number (~1.7s). That gap is your latency win.")
+print("\nIf you got here with no error, the GPU STT path works.")

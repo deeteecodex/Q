@@ -33,17 +33,15 @@ MAX_QUERY = 120
 SCHEMA = {
     "type": "function",
     "name": "new_tab_search",
-    "description": "Search Google, YouTube or Wikipedia in a NEW TAB in my browser, with the cursor doing it visibly. Works whether "
-                   "the browser is already in front, open in the background, or closed (opens or focuses it automatically after I "
-                   "say yes). Do NOT call read_window first: this tool does everything itself. Use open_url instead when opening "
-                   "a specific site/service directly (like Spotify, Myntra, Netflix) rather than searching. "
-                   "I am asked once before it runs, so do not announce it. If it is refused or cancelled, say so and do not try "
-                   "again unless I ask.",
+    "description": (
+        "Search Google/YouTube/Wikipedia in a new browser tab (opens/focuses browser; no read_window needed). "
+        "Use open_url for direct sites. Do not announce before confirmation."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "What to search for, exactly as I said it."},
-            "site": {"type": "string", "description": "google, youtube or wikipedia. ALWAYS use google when I did not name a site — ONLY use youtube when I explicitly say YouTube, video, song, or watch."},
+            "query": {"type": "string", "description": "Search query."},
+            "site": {"type": "string", "description": "google (default), youtube (only for video/song/watch), or wikipedia."},
         },
         "required": ["query", "site"],
         "additionalProperties": False,

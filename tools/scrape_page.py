@@ -47,31 +47,16 @@ SCHEMA = {
     "type": "function",
     "name": "scrape_page",
     "description": (
-        "Deep-read or scrape a web page using headless Playwright (0 MB idle RAM): auto-scrolls lazy sections, "
-        "safely expands collapsed FAQs/accordions/<details>/Show-more toggles, and extracts clean text and tables "
-        "(plus optional links) in one call. Pass url=\"\" to scrape the currently open browser tab's URL. "
-        "Prefer this over looping scroll_window + read_window when asked to scrape or read an entire page or its FAQs. "
-        "For private logged-in tabs that fail or show a login screen, fall back to read_window."
+        "Deep-read a web page via Playwright (scrolls, expands FAQs/accordions, extracts text/tables). "
+        "Pass url=\"\" for the active browser tab. Use read_window if login-walled."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "url": {
-                "type": "string",
-                "description": "Public http/https URL to scrape, or empty string \"\" to read the active browser tab's URL.",
-            },
-            "expand": {
-                "type": "boolean",
-                "description": "Auto-expand collapsed FAQs, <details>, [aria-expanded=false] accordions, and Show-more buttons.",
-            },
-            "include_links": {
-                "type": "boolean",
-                "description": "Include a compact list of key links (text -> URL) from the page.",
-            },
-            "include_tables": {
-                "type": "boolean",
-                "description": "Format HTML tables as pipe-separated Markdown rows.",
-            },
+            "url": {"type": "string", "description": "http/https URL, or \"\" for active tab."},
+            "expand": {"type": "boolean", "description": "Expand FAQs/accordions."},
+            "include_links": {"type": "boolean", "description": "Include key links."},
+            "include_tables": {"type": "boolean", "description": "Tables as Markdown."},
         },
         "required": ["url", "expand", "include_links", "include_tables"],
         "additionalProperties": False,

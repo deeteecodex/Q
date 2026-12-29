@@ -277,6 +277,40 @@ class TtsWorker(QObject):
         self.level_changed.emit(0.0)
         self.speaking_changed.emit(False)
 
+    def close_stream(self) -> None:
+        """Close the PortAudio output stream safely and clear any stalled Speaking state (for device hot-swap)."""
+        self.cancel()
+        st, self._stream = self._stream, None
+        if st is not None:
+            try:
+                st.stop()
+            except Exception:
+                pass
+            try:
+                st.close()
+            except Exception:
+                pass
+
+    def open_stream(self) -> None:
+        """Re-open the PortAudio output stream onto the current Windows default playback device."""
+        if self._stream is not None:
+            return
+        try:
+            st = sd.OutputStream(
+                samplerate=OUT_RATE,
+                channels=1,
+                dtype="float32",
+                blocksize=OUT_BLOCK,
+                device=OUT_DEVICE,
+                callback=self._on_output,
+            )
+            st.start()
+            self._stream = st
+            print(f"[tts] output stream reopened (latency {st.latency * 1000:.0f} ms)")
+        except Exception as exc:
+            self._stream = None
+            print(f"[tts] could not reopen output stream: {exc}")
+
     def stop(self) -> None:
         self._jobs.put(None)               # sentinel: tells the worker loop to exit
         if self._stream is not None:
