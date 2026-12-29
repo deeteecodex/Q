@@ -9,6 +9,7 @@ of the exact block it is playing, so the aurora moves in sync with the voice.
 """
 
 import math
+import os
 import queue
 import re
 import threading
@@ -326,6 +327,9 @@ class TtsWorker(QObject):
             ensure_model_files()
             print("[tts] loading Kokoro...")
             t0 = time.perf_counter()
+            # Keep Kokoro on CPU: avoids competing with Parakeet STT / D3D11 aurora on CUDA during startup,
+            # eliminates the TensorRT fallback banner, saves ~600 MiB VRAM, and loads ~3x faster (~1.3s vs ~3.9s).
+            os.environ.setdefault("ONNX_PROVIDER", "CPUExecutionProvider")
             self._kokoro = Kokoro(str(MODEL_DIR / MODEL_FILE), str(MODEL_DIR / VOICES_FILE))
             self._kvoice = _build_voice(self._kokoro)
             # Warm-up: the first synthesis is slower, so pay that cost now, not on the first reply.
