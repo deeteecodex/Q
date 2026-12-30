@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/91133b8b-17f2-4aa4-a728-38a3c7a50661
 
 - **Local-first privacy:** No background screen recording or streaming. Actions inspect the UIA tree locally; screenshots are captured in memory only when you ask.
 - **Bring your own LLM:** Hot-swap live between **Ollama**, **LM Studio**, and **OpenAI** inside **Dock → Config** — no restart. Mix cloud + local per role via `.env`.
-- **Fast local voice:** **NVIDIA Parakeet TDT 0.6B v2** (CUDA `fp16`) + Silero VAD for STT; **ElevenLabs** streaming TTS with automatic free local **Kokoro** fallback.
+- **Fast local voice:** **NVIDIA Parakeet TDT 0.6B v2** (`int8`, ~0 MB VRAM) + Silero VAD for STT; **ElevenLabs** streaming TTS with automatic free local **Kokoro** fallback.
 - **Eyes & Hands control:** Multi-step desktop agent with a click-through ghost cursor, Start Menu app launcher, window switching, scrolling, allow-listed keys, swipes, context menus, and spoken confirmation for risky actions.
 - **Web scraping & search:** Lazy-loaded Playwright page scraper (`0 MB` idle RAM) and automatic `web_search` (OpenAI hosted or local SearXNG/DuckDuckGo).
 - **Ambient Windows UI:** D3D11 top-edge aurora, screenshot-invisible overlays (`WDA_EXCLUDEFROMCAPTURE`), Dynamic Island, split-pill timers, Circle-to-Search (with native Screenshots saving), and pull-down **Dock v2** (`Chat`, `Debug` + PowerShell, `Config`, `Spotify`, `Gmail`, `GCal & Tasks`, `CTA`, `Keys`).
@@ -108,7 +108,7 @@ Q includes local Python solvers for 6 single-player classics via a single `play_
 ## Architecture
 
 ```text
-Mic -> Silero VAD -> Parakeet TDT 0.6B v2 (GPU) -> TurnManager
+Mic -> Silero VAD -> Parakeet TDT 0.6B v2 (local int8) -> TurnManager
    -> BrainWorker (OpenAI Responses OR Ollama/LM Studio)
       -> tools/ (UIA, Playwright scraper, Google Workspace, play_game, search)
       -> ConfirmGate (code-enforced safety)

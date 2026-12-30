@@ -32,8 +32,8 @@ from audio_in import SAMPLE_RATE
 
 # ---- Tunables: play with these ------------------------------------------
 STT_MODEL = os.getenv("STT_MODEL", "nemo-parakeet-tdt-0.6b-v2").strip() or "nemo-parakeet-tdt-0.6b-v2"
-STT_QUANTIZATION = (os.getenv("STT_QUANTIZATION", "fp16").strip() or None)  # "fp16" on RTX Tensor Cores; "int8" for CPU-only
-DEVICE = (os.getenv("STT_DEVICE") or "cuda").strip().lower()                # "cuda" on NVIDIA GPUs, auto-falls back to "cpu"
+STT_QUANTIZATION = (os.getenv("STT_QUANTIZATION", "int8").strip() or None)  # 616 MB int8: matches fp16 accuracy at ~0 MB VRAM
+DEVICE = (os.getenv("STT_DEVICE") or "cpu").strip().lower()                  # "cpu" avoids 4 GB laptop VRAM pressure & startup hitch
 VOCAB: list[str] = []     # Parakeet TDT takes no Whisper initial_prompt; previous vocab backed up in data/stt_vocab_backup.txt
 INITIAL_PROMPT = ""
 DROPPED_LOG = Path(__file__).parent / "data" / "stt_dropped.log"
@@ -74,11 +74,10 @@ def _clean_text(raw: str, audio_s: float) -> str:
 
 def _make_session_options() -> ort.SessionOptions:
     opts = ort.SessionOptions()
-    # Extended/all fusion corrupts Parakeet fp16 activations on CUDAExecutionProvider (blanks / <unk>).
-    # ORT_ENABLE_BASIC stays exact, loads in ~2s, and runs ~100ms per utterance on RTX 3050.
+    # Extended/all fusion can corrupt fp16 activations on CUDA; ORT_ENABLE_BASIC is fast and exact on both CPU & CUDA.
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    # Keep CPU threads modest so ORT doesn't starve Qt's 60 Hz island or PortAudio's mic callback.
-    opts.intra_op_num_threads = 2
+    # 4 threads keeps int8 CPU fast (~140–315 ms on short commands) without starving Qt's 60 Hz UI or PortAudio.
+    opts.intra_op_num_threads = 4
     opts.inter_op_num_threads = 1
     opts.log_severity_level = 3  # errors only (suppresses harmless Memcpy/ScatterND warnings)
     return opts

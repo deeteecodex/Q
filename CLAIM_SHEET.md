@@ -21,7 +21,7 @@
   - **`Snake` (`play_snake.py`):** Strict **BFS shortest-path + virtual tail-safety + tail-chasing stall** solver (`rect err=0 px` on `17×15` Google Snake, `69/100` sim peak on `10×10`). Live Google Snake run: **`25` apples / `82` turns / length `28`** (stopped cleanly on window switch).
   - **3-layer anti-fake guard** on every game (rejects image viewers/editors/wallpaper/static image tabs, runs a live single-cell/board/animation response probe, stops on Pause / focus loss / mouse movement).
 - **Turn-Scoped Seamless Ghost Cursor** — Click-through, transparent overlay dart that **never steals focus or hijacks your real mouse**. Emerges from the Dynamic Island once, stays parked with a 30 Hz breathing pulse between LLM rounds, **auto-chains** across multi-step hops with no blink, and glides non-blockingly at high speed across 2048 boards using a locked window rect to prevent Windows DWM jitter.
-- **Measured Local Speech Speed (Parakeet v2)** — Local `nvidia/parakeet-tdt-0.6b-v2` (ONNX `fp16` via `onnx-asr` + `onnxruntime-gpu==1.26.0`, `ORT_ENABLE_BASIC`) on RTX 3050 CUDA loads in **3.4–4.9s** and transcribes **1.2–4.5s of audio in 0.12–0.34s** (zero vocab hints, auto CPU fallback; Whisper completely removed).
+- **Measured Local Speech Speed (Parakeet v2)** — Local `nvidia/parakeet-tdt-0.6b-v2` (ONNX `int8`, `616 MB`, via `onnx-asr` on CPU) loads in **~2s**, uses **~11 MiB VRAM** (down from **`+2,359 MiB`** on `fp16`), and transcribes **0.8–4.0s commands in 0.14–0.31s** — zero vocab hints, zero GPU contention (A/B tested: matched or beat `fp16` on all 8 saved clips!).
 - **Code-Enforced Safety (Not Prompt-Only)** — Risky desktop actions go through a Python-level **ConfirmGate** (spoken yes/no or tick/cross blobs), dangerous keys (`Delete`, `Alt+F4`, `Win+*`, `Ctrl+W`) are strictly excluded from `press_key`, destructive keywords (`delete`, `buy`, `pay`, `send`, `submit`, `logout`) force confirmation back ON even in Hands mode, unnamed password fields (`CurrentIsPassword`) are hard-blocked, and `MemoryStore` blocks secret-like strings before writing to disk.
 - **Transparent Complexity-Score Model Router** — Logs the exact score and reasons for every single LLM call (`[route] round 0 score=X/3 -> model [reasons]`). Simple tasks stay on the fast model (`gpt-6-luna`); only complex multi-step/reasoning/mutating/escalated requests (`score >= 3`) escalate to `gpt-6.1-terra`. Local backends stay on **one** loaded model by default (no VRAM swapping).
 - **Slashed Multi-Step API Calls Without Limiting AI Intelligence** — Combines 4 optimizations while keeping the full LLM loop in charge of nuanced/multi-step goals:
@@ -43,7 +43,7 @@
 | Tracked Python lines | **27,588** | Working tree count |
 | Registered tools | **22** (**21** active OpenAI schemas + `LOCAL_ONLY` `local_search`) | `tools/__init__.py` |
 | Tool schema overhead | **11,507 chars (~2,876 tok)** — **−39.1%** after `play_game` merge + compact trims | Live measurement |
-| Local Parakeet STT latency | **0.12–0.34s** for 1.2–4.5s clips (CUDA `fp16`, `onnx-asr`) | `logs/q_20261229_025659.log` |
+| Local Parakeet STT latency | **0.14–0.31s** for 0.8–4.0s clips (`int8` CPU, **+11 MiB VRAM**, `616 MB` model) | Live A/B benchmark |
 | Local Kokoro TTS startup | **~1.8–3.9s** | `logs/q_20261229_025659.log` |
 | `play_2048` solver throughput | **432 moves/sec** (sim to `1024` in `1.20s`) | Local benchmark |
 | `play_2048` live browser speed | **361 moves in 62.96s** (~5.7 moves/sec w/ ghost cursor) | `logs/q_20261224_033224.log` |

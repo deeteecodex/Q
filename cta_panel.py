@@ -353,7 +353,7 @@ class CTAPanel(QWidget):
         fmt = self._fmt
         target_dir = self._download_dir
         target_dir.mkdir(parents=True, exist_ok=True)
-        out_tmpl = str(target_dir / "%(title)s.%(ext)s")
+        out_tmpl = str(target_dir / "%(title)s [%(id)s].%(ext)s")
         cmd = [exe, "--no-playlist", "--no-update", "--windows-filenames", "-o", out_tmpl]
         if ff_exe:
             cmd += ["--ffmpeg-location", str(Path(ff_exe).parent)]
@@ -400,7 +400,11 @@ class CTAPanel(QWidget):
                     print(f"[cta] HTTP 403 for {url}; retrying with web_safari/web client...")
                     r = _exec(retry_cmd)
                 if r.returncode == 0:
-                    self._status_msg.emit(f"Saved {fmt.upper()} to {_short_dir(target_dir)}", "#7ef2a6")
+                    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+                    if "has already been downloaded" in combined and "Destination:" not in combined:
+                        self._status_msg.emit(f"Already exists in {_short_dir(target_dir)}", "#ffb86c")
+                    else:
+                        self._status_msg.emit(f"Saved {fmt.upper()} to {_short_dir(target_dir)}", "#7ef2a6")
                 else:
                     raw_err = _pick_error(r.stderr, r.stdout)
                     print(f"[cta] yt-dlp failed (rc={r.returncode}) for {url}: {raw_err}")
