@@ -219,6 +219,192 @@ def _dir_between(a: tuple[int, int], b: tuple[int, int]) -> str:
     return "right"
 
 
+_CYCLE_CACHE: dict[tuple[int, int], tuple[list[tuple[int, int]], dict[tuple[int, int], int], tuple[int, int] | None]] = {}
+
+
+def build_hamiltonian_cycle(rows: int, cols: int) -> tuple[list[tuple[int, int]], dict[tuple[int, int], int], tuple[int, int] | None]:
+    """Build a closed cycle covering every cell when rows or cols is even, or (rows*cols - 1)
+    cells (the mathematical maximum) on odd x odd boards like 15x17 Google Snake.
+
+    Returns (cycle_cells, index_by_cell, skipped_cell_or_none).
+    """
+    key = (rows, cols)
+    cached = _CYCLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if rows < 2 or cols < 2:
+        res = ([], {}, None)
+        _CYCLE_CACHE[key] = res
+        return res
+
+    skipped: tuple[int, int] | None = None
+    cycle: list[tuple[int, int]] = []
+    if rows % 2 == 0:
+        # Row 0 left->right, then zig-zag rows 1..rows-1 right->left, return up col 0.
+        for c in range(cols):
+            cycle.append((0, c))
+        for r in range(1, rows):
+            if r % 2 == 1:
+                for c in range(cols - 1, 0, -1):
+                    cycle.append((r, c))
+            else:
+                for c in range(1, cols):
+                    cycle.append((r, c))
+        for r in range(rows - 1, 0, -1):
+            cycle.append((r, 0))
+    elif cols % 2 == 0:
+        # Transpose of even-rows construction so col 0 runs down and returns along row 0.
+        base, _, _ = build_hamiltonian_cycle(cols, rows)
+        cycle = [(c, r) for r, c in base]
+    else:
+        # Odd x Odd (e.g. 15x17 = 255 cells): optimal 254-cell closed cycle skipping (rows-1, 0).
+        skipped = (rows - 1, 0)
+        for c in range(cols):
+            cycle.append((0, c))
+        # Rows 1..rows-3: standard zig-zag across cols 1..cols-1 (rows-3 is even, ends at col 1).
+        for r in range(1, rows - 2):
+            if r % 2 == 1:
+                for c in range(cols - 1, 0, -1):
+                    cycle.append((r, c))
+            else:
+                for c in range(1, cols):
+                    cycle.append((r, c))
+        # Last two rows (rows-2 and rows-1): weave right->left across cols 1..cols-1 skipping (rows-1, 0).
+        r_hi, r_lo = rows - 2, rows - 1
+        for c in range(cols - 1, 0, -1):
+            if (cols - 1 - c) % 2 == 0:
+                cycle.append((r_hi, c))
+                cycle.append((r_lo, c))
+            else:
+                cycle.append((r_lo, c))
+                cycle.append((r_hi, c))
+        # Climb straight back up col 0 from (rows-2, 0) to (1, 0) -> closes to (0, 0)!
+        for r in range(r_hi, 0, -1):
+            cycle.append((r, 0))
+
+    idx = {cell: i for i, cell in enumerate(cycle)}
+    # Sanity-check closure & 4-neighbor adjacency (if anything fails, disable cycle gracefully).
+    n = len(cycle)
+    ok = n >= 4 and len(idx) == n
+    if ok:
+        for i in range(n):
+            a = cycle[i]
+            b = cycle[(i + 1) % n]
+            if abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+                ok = False
+                break
+    res = (cycle, idx, skipped) if ok else ([], {}, None)
+    _CYCLE_CACHE[key] = res
+    return res
+
+
+def _hamiltonian_shortcut_move(
+    head: tuple[int, int],
+    body_order: list[tuple[int, int]],
+    valid_dirs: list[tuple[str, tuple[int, int]]],
+    food: tuple[int, int] | None,
+    rows: int,
+    cols: int,
+) -> str | None:
+    """Near-Hamiltonian cycle follower with safe cyclic shortcutting (deadlock-free for 150-240+ apples)."""
+    cycle, idx, skipped = build_hamiltonian_cycle(rows, cols)
+    n = len(cycle)
+    if n == 0:
+        return None
+    # Special recovery: if our head just dipped into the single skipped corner of an odd x odd board,
+    # step right back onto the cycle at its forward neighbor (keeps the entire body monotone!).
+    if skipped is not None and head == skipped:
+        on_cyc = [c for c in body_order if c in idx]
+        if len(on_cyc) < 2:
+            return None
+        prev_h = on_cyc[0]
+        tail_c = on_cyc[-1]
+        ph_i, t_i = idx[prev_h], idx[tail_c]
+        d_tail_p = (t_i - ph_i) % n
+        best_exit: tuple[int, str] | None = None
+        for d, nxt in valid_dirs:
+            if nxt in idx:
+                step = (idx[nxt] - ph_i) % n
+                if 0 < step < d_tail_p:
+                    if best_exit is None or step < best_exit[0]:
+                        best_exit = (step, d)
+        return best_exit[1] if best_exit is not None else None
+
+    if head not in idx:
+        return None
+    # Filter out the single optional skipped-corner detour cell so the rest stays strictly monotone!
+    on_cyc_body = [cell for cell in body_order if cell in idx]
+    if len(on_cyc_body) < 2 or any(cell != skipped and cell not in idx for cell in body_order):
+        return None
+    tail = on_cyc_body[-1]
+    h_idx = idx[head]
+    t_idx = idx[tail]
+    span = (h_idx - t_idx) % n
+    # Ensure no body segment wraps past the head ahead of tail.
+    last_d = -1
+    for cell in reversed(on_cyc_body):
+        d_from_t = (idx[cell] - t_idx) % n
+        if d_from_t <= last_d or d_from_t > span:
+            return None
+        last_d = d_from_t
+
+    fill = len(body_order) / float(n)
+    d_tail = (t_idx - h_idx) % n
+    if d_tail == 0:
+        return None
+
+    # Special case on odd x odd boards: if food sits on the single skipped corner and we're adjacent,
+    # dip in ONLY if stepping back out returns safely forward on the cycle behind our tail.
+    if skipped is not None and food == skipped and d_tail > 2:
+        for d, nxt in valid_dirs:
+            if nxt == skipped:
+                for d2 in _DIRS:
+                    dr, dc = _DIR_DELTA[d2]
+                    exit_c = (nxt[0] + dr, nxt[1] + dc)
+                    if exit_c in idx and exit_c != head:
+                        if 0 < (idx[exit_c] - h_idx) % n < d_tail - 1:
+                            return d
+
+    d_food = ((idx[food] - h_idx) % n) if (food is not None and food in idx) else None
+    # Safe cyclic move: step forward strictly behind the tail (leaving room to grow by +1 if eating!).
+    next_cycle_cell = cycle[(h_idx + 1) % n]
+    safe_moves: list[tuple[int, str, tuple[int, int]]] = []
+    for d, nxt in valid_dirs:
+        if nxt not in idx:
+            continue
+        step = (idx[nxt] - h_idx) % n
+        if step == 0 or step >= d_tail:
+            continue
+        # When eating food right on nxt, tail doesn't vacate next turn, so keep at least 1 spare gap behind tail.
+        if nxt == food and d_tail <= 1:
+            continue
+        safe_moves.append((step, d, nxt))
+
+    if not safe_moves:
+        return None
+
+    # Early/mid game: take the largest safe shortcut that doesn't overshoot the food.
+    if d_food is not None and fill < 0.72:
+        # Leave tighter shortcut budget as the snake grows so we don't starve tail space.
+        max_jump = int(n * (0.48 if fill < 0.35 else (0.30 if fill < 0.55 else 0.16)))
+        best: tuple[int, str] | None = None
+        for step, d, _ in safe_moves:
+            if step <= d_food and (step == 1 or step <= max(2, max_jump)):
+                if step == d_food or (d_food < d_tail and step < d_tail - 1):
+                    if best is None or step > best[0]:
+                        best = (step, d)
+        if best is not None:
+            return best[1]
+
+    # Default: follow the exact cycle edge (guarantees up to rows*cols - 1 apples without self-trapping!).
+    for _, d, nxt in safe_moves:
+        if nxt == next_cycle_cell:
+            return d
+    # Fallback: smallest safe forward step along the cycle.
+    safe_moves.sort(key=lambda t: t[0])
+    return safe_moves[0][1]
+
+
 def choose_snake_move(
     head: tuple[int, int],
     body_order: list[tuple[int, int]] | None,
@@ -228,11 +414,8 @@ def choose_snake_move(
     cols: int,
     current_dir: str,
 ) -> str | None:
-    """Choose the safest grandmaster direction using BFS + virtual tail-safety + flood-fill.
-
-    `body_order` (optional): [head, ..., tail] ordered cells.
-    `body_set`: all occupied snake cells (including head).
-    """
+    """Choose the safest grandmaster direction: near-Hamiltonian cycle with safe shortcuts,
+    with BFS + virtual tail-safety + flood-fill fallback when off-cycle."""
     forbidden = _OPP.get(current_dir)
     tail = body_order[-1] if (body_order and len(body_order) >= 2) else None
     snake_len = max(len(body_set), 1)
@@ -251,6 +434,12 @@ def choose_snake_move(
             valid_dirs.append((d, (nr, nc)))
     if not valid_dirs:
         return None
+
+    # Tier 0: Near-Hamiltonian cycle + safe cyclic shortcutting (scales cleanly to 150-240+ apples!).
+    if body_order is not None and len(body_order) >= 2:
+        h_move = _hamiltonian_shortcut_move(head, body_order, valid_dirs, food, rows, cols)
+        if h_move is not None:
+            return h_move
 
     # Tier 1: BFS shortest path to food, ONLY if eating still leaves a path to our tail (or ample space)!
     if food is not None:

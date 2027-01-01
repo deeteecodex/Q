@@ -247,9 +247,223 @@ def _csp_components(
     return safe, mines, probs
 
 
+def _csp_global_mine_count(
+    board: list[list[int]],
+    known_mines: set[tuple[int, int]],
+    cons: list[tuple[frozenset[tuple[int, int]], int]],
+    total_mines: int,
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]], dict[tuple[int, int], float]]:
+    """Exact global mine-count CSP across all frontier components + untouched interior cells."""
+    rows = len(board)
+    cols = len(board[0]) if rows else 0
+    all_unk = [
+        (r, c)
+        for r in range(rows)
+        for c in range(cols)
+        if board[r][c] == UNKNOWN and (r, c) not in known_mines
+    ]
+    rem_total = total_mines - len(known_mines)
+    safe: set[tuple[int, int]] = set()
+    mines: set[tuple[int, int]] = set()
+    probs: dict[tuple[int, int], float] = {}
+
+    if not all_unk or rem_total < 0 or rem_total > len(all_unk):
+        return safe, mines, probs
+    if rem_total == 0:
+        return set(all_unk), mines, {v: 0.0 for v in all_unk}
+    if rem_total == len(all_unk):
+        return safe, set(all_unk), {v: 1.0 for v in all_unk}
+
+    # Group frontier constraints into connected components.
+    frontier_set: set[tuple[int, int]] = set()
+    var_to_cons: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for idx, (s, _) in enumerate(cons):
+        for v in s:
+            frontier_set.add(v)
+            var_to_cons[v].append(idx)
+    interior = [v for v in all_unk if v not in frontier_set]
+    n_int = len(interior)
+
+    comp_data: list[tuple[list[tuple[int, int]], dict[int, tuple[int, list[int]]]]] = []
+    visited_c: set[int] = set()
+    for start_c in range(len(cons)):
+        if start_c in visited_c:
+            continue
+        comp_c: list[int] = []
+        comp_v: set[tuple[int, int]] = set()
+        stack = [start_c]
+        visited_c.add(start_c)
+        while stack:
+            ci = stack.pop()
+            comp_c.append(ci)
+            for v in cons[ci][0]:
+                if v not in comp_v:
+                    comp_v.add(v)
+                    for ni in var_to_cons[v]:
+                        if ni not in visited_c:
+                            visited_c.add(ni)
+                            stack.append(ni)
+        if len(comp_v) > MAX_COMPONENT_VARS:
+            return safe, mines, probs  # fallback to local CSP when a single frontier explodes
+
+        vars_list = sorted(comp_v)
+        v_idx = {v: i for i, v in enumerate(vars_list)}
+        local_cons = [([v_idx[v] for v in cons[ci][0]], cons[ci][1]) for ci in comp_c]
+        var_cons: list[list[int]] = [[] for _ in range(len(vars_list))]
+        for li, (vs, _) in enumerate(local_cons):
+            for vi in vs:
+                var_cons[vi].append(li)
+
+        # Enumerate valid solutions per component bucketed by mine count k.
+        by_k: dict[int, tuple[int, list[int]]] = {}
+        assign = [-1] * len(vars_list)
+        acc_cnt: dict[int, int] = defaultdict(int)
+        acc_hits: dict[int, list[int]] = defaultdict(lambda: [0] * len(vars_list))
+
+        def _ok(vi: int) -> bool:
+            for li in var_cons[vi]:
+                vs, req = local_cons[li]
+                m_cnt = u_cnt = 0
+                for j in vs:
+                    a = assign[j]
+                    if a == 1:
+                        m_cnt += 1
+                    elif a == -1:
+                        u_cnt += 1
+                if m_cnt > req or m_cnt + u_cnt < req:
+                    return False
+            return True
+
+        def _bt(pos: int, cur_m: int) -> None:
+            if cur_m > rem_total:
+                return
+            if pos == len(vars_list):
+                acc_cnt[cur_m] += 1
+                hits = acc_hits[cur_m]
+                for j in range(len(vars_list)):
+                    if assign[j] == 1:
+                        hits[j] += 1
+                return
+            for val in (0, 1):
+                assign[pos] = val
+                if _ok(pos):
+                    _bt(pos + 1, cur_m + val)
+            assign[pos] = -1
+
+        _bt(0, 0)
+        if not acc_cnt:
+            return safe, mines, probs
+        for k, cnt in acc_cnt.items():
+            by_k[k] = (cnt, acc_hits[k])
+        comp_data.append((vars_list, by_k))
+
+    # DP combine component mine-count distributions with C(n_int, k_int) interior ways!
+    n_comp = len(comp_data)
+    prefix: list[dict[int, int]] = [{0: 1}]
+    for _, by_k in comp_data:
+        prev = prefix[-1]
+        nxt: dict[int, int] = defaultdict(int)
+        for s_prev, w_prev in prev.items():
+            for k, (cnt, _) in by_k.items():
+                if s_prev + k <= rem_total:
+                    nxt[s_prev + k] += w_prev * cnt
+        prefix.append(dict(nxt))
+
+    suffix: list[dict[int, int]] = [{} for _ in range(n_comp + 1)]
+    suffix[n_comp] = {0: 1}
+    for i in range(n_comp - 1, -1, -1):
+        _, by_k = comp_data[i]
+        nxt_s = suffix[i + 1]
+        cur_s: dict[int, int] = defaultdict(int)
+        for s_after, w_after in nxt_s.items():
+            for k, (cnt, _) in by_k.items():
+                if s_after + k <= rem_total:
+                    cur_s[s_after + k] += w_after * cnt
+        suffix[i] = dict(cur_s)
+
+    total_ways = 0
+    int_mine_ways = 0
+    for f_sum, w_front in prefix[n_comp].items():
+        k_int = rem_total - f_sum
+        if 0 <= k_int <= n_int:
+            ways = w_front * math.comb(n_int, k_int)
+            total_ways += ways
+            int_mine_ways += ways * k_int
+
+    if total_ways == 0:
+        return safe, mines, probs
+
+    # Compute exact posterior mine probability for every frontier cell.
+    for i, (vars_list, by_k) in enumerate(comp_data):
+        other: dict[int, int] = defaultdict(int)
+        for s_pre, w_pre in prefix[i].items():
+            for s_suf, w_suf in suffix[i + 1].items():
+                if s_pre + s_suf <= rem_total:
+                    other[s_pre + s_suf] += w_pre * w_suf
+        cell_ways = [0] * len(vars_list)
+        for k, (_cnt, hits) in by_k.items():
+            mult = 0
+            for s_other, w_other in other.items():
+                k_int = rem_total - (s_other + k)
+                if 0 <= k_int <= n_int:
+                    mult += w_other * math.comb(n_int, k_int)
+            if mult:
+                for j in range(len(vars_list)):
+                    cell_ways[j] += hits[j] * mult
+        for j, v in enumerate(vars_list):
+            p = cell_ways[j] / float(total_ways)
+            probs[v] = p
+            if cell_ways[j] == 0:
+                safe.add(v)
+            elif cell_ways[j] == total_ways:
+                mines.add(v)
+
+    # Interior untouched cells share exact probability E[k_int] / n_int.
+    if n_int > 0:
+        p_int = int_mine_ways / float(total_ways * n_int)
+        for v in interior:
+            probs[v] = p_int
+            if int_mine_ways == 0:
+                safe.add(v)
+            elif int_mine_ways == total_ways * n_int:
+                mines.add(v)
+
+    return safe, mines, probs
+
+
+def find_chord_targets(
+    board: list[list[int]],
+    known_mines: set[tuple[int, int]],
+    safe_cells: set[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], set[tuple[int, int]]]:
+    """Find satisfied number cells eligible for single-click chording, plus which safe cells they cover."""
+    rows = len(board)
+    cols = len(board[0]) if rows else 0
+    chords: list[tuple[int, int]] = []
+    covered: set[tuple[int, int]] = set()
+    for r in range(rows):
+        for c in range(cols):
+            val = board[r][c]
+            if not (1 <= val <= 8):
+                continue
+            nbs = _neighbors(r, c, rows, cols)
+            flagged = sum(1 for nb in nbs if board[nb[0]][nb[1]] == FLAGGED)
+            if flagged != val:
+                continue
+            unrevealed = [nb for nb in nbs if board[nb[0]][nb[1]] == UNKNOWN]
+            if not unrevealed:
+                continue
+            # Only chord if every remaining unrevealed neighbor is proven safe (never chord a guess!).
+            if all(nb in safe_cells and nb not in known_mines for nb in unrevealed):
+                chords.append((r, c))
+                covered.update(unrevealed)
+    return chords, covered
+
+
 def solve_step(
     board: list[list[int]],
     known_mines: set[tuple[int, int]],
+    total_mines: int | None = None,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], tuple[int, int] | None, float]:
     """Analyze current board and return (safe_cells, mine_cells, forced_guess, guess_risk)."""
     rows = len(board)
@@ -306,12 +520,21 @@ def solve_step(
         new_mines = sorted(m for m in mines if board[m[0]][m[1]] != FLAGGED)
         return sorted(safe), new_mines, None, 0.0
 
-    # Pass 3: Exact connected-component CSP backtracking
+    # Pass 3: Exact connected-component CSP (plus global mine-count CSP when total_mines is known!)
     cons = _build_constraints(board, work_mines)
-    csp_safe, csp_mines, probs = _csp_components(cons)
-    if csp_safe or csp_mines:
-        new_mines = sorted(m for m in csp_mines if board[m[0]][m[1]] != FLAGGED)
-        return sorted(csp_safe), new_mines, None, 0.0
+    if total_mines is not None and total_mines > 0:
+        g_safe, g_mines, g_probs = _csp_global_mine_count(board, work_mines, cons, total_mines)
+        if g_safe or g_mines:
+            new_mines = sorted(m for m in g_mines if board[m[0]][m[1]] != FLAGGED)
+            return sorted(g_safe), new_mines, None, 0.0
+        probs = g_probs
+    else:
+        probs = {}
+    if not probs:
+        csp_safe, csp_mines, probs = _csp_components(cons)
+        if csp_safe or csp_mines:
+            new_mines = sorted(m for m in csp_mines if board[m[0]][m[1]] != FLAGGED)
+            return sorted(csp_safe), new_mines, None, 0.0
 
     # Pass 4: Forced guess — pick lowest exact mine probability (center on empty board)
     all_unk = [
@@ -866,6 +1089,7 @@ def _click_cell(
     r: int,
     c: int,
     right: bool = False,
+    middle: bool = False,
     visual: bool = True,
     prev_xy: tuple[float, float] | None = None,
 ) -> tuple[float, float]:
@@ -880,7 +1104,11 @@ def _click_cell(
         except Exception:
             pass
     win32api.SetCursorPos((int(round(cx)), int(round(cy))))
-    if right:
+    if middle:
+        win32api.mouse_event(win32con.MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0)
+        time.sleep(0.012)
+        win32api.mouse_event(win32con.MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0)
+    elif right:
         win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
         time.sleep(0.012)
         win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
@@ -893,7 +1121,13 @@ def _click_cell(
 
 # ---- Tool Entry Point -------------------------------------------------------
 
-def run(max_clicks: int = 450, flag_mines: bool = True, visual_cursor: bool = True) -> str:
+def run(
+    max_clicks: int = 450,
+    flag_mines: bool = True,
+    visual_cursor: bool = True,
+    total_mines: int = 0,
+    use_chording: bool = True,
+) -> str:
     if not read_window.listening():
         return "Refused: I am paused, so I did not play Minesweeper."
 
@@ -924,7 +1158,11 @@ def run(max_clicks: int = 450, flag_mines: bool = True, visual_cursor: bool = Tr
     known_mines: set[tuple[int, int]] = set()
     clicks = 0
     flags = 0
+    chords = 0
     guesses = 0
+    chord_ok = bool(use_chording and flag_mines)
+    chord_tested = False
+    mine_total = int(total_mines) if total_mines and total_mines > 0 else None
     prev_xy: tuple[float, float] | None = None
     first_probe_done = False
     t0 = time.perf_counter()
@@ -953,7 +1191,7 @@ def run(max_clicks: int = 450, flag_mines: bool = True, visual_cursor: bool = Tr
                 if board[r][c] == FLAGGED:
                     known_mines.add((r, c))
 
-        safe_cells, mine_cells, forced, risk = solve_step(board, known_mines)
+        safe_cells, mine_cells, forced, risk = solve_step(board, known_mines, total_mines=mine_total)
         known_mines.update(mine_cells)
 
         if not safe_cells and not mine_cells and forced is None:
@@ -1014,9 +1252,41 @@ def run(max_clicks: int = 450, flag_mines: bool = True, visual_cursor: bool = Tr
                 clicks += 1
                 time.sleep(0.03)
 
-        # Reveal all deduced safe cells in one batch before re-reading the board!
+        # Chord satisfied numbers first (1 click clears all safe neighbors), then reveal any leftover safe cells.
         if safe_cells:
-            for sr, sc in safe_cells:
+            remaining_safe = set(safe_cells)
+            if chord_ok:
+                chord_targets, covered = find_chord_targets(board, known_mines, remaining_safe)
+                for cr, cc in chord_targets:
+                    if clicks >= max_clicks:
+                        break
+                    if not read_window.listening() or int(_user32.GetForegroundWindow() or 0) != start_hwnd:
+                        return f"Stopped (paused/focus changed) after {clicks} click(s) and {flags} flag(s)."
+                    if _user_moved_mouse(prev_xy):
+                        return f"Stopped (you moved the mouse) after {clicks} click(s) and {flags} flag(s)."
+                    prev_xy = _click_cell(
+                        board_screen, rows, cols, cr, cc,
+                        middle=(theme_hint != "google"),
+                        visual=visual_cursor, prev_xy=prev_xy,
+                    )
+                    clicks += 1
+                    chords += 1
+                    time.sleep(0.04)
+                if chord_targets and not chord_tested:
+                    time.sleep(0.10)
+                    chord_tested = True
+                    try:
+                        chk_img, _ = _grab_window_rgb(clamped)
+                        chk_board = read_board(chk_img, board_rect, rows, cols, theme_hint)
+                        if any(chk_board[sr][sc] != UNKNOWN for sr, sc in covered):
+                            remaining_safe -= covered
+                        else:
+                            chord_ok = False  # site disabled chording; fall back to direct safe clicks
+                    except Exception:
+                        chord_ok = False
+                elif chord_targets:
+                    remaining_safe -= covered
+            for sr, sc in sorted(remaining_safe):
                 if clicks >= max_clicks:
                     break
                 if not read_window.listening() or int(_user32.GetForegroundWindow() or 0) != start_hwnd:

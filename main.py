@@ -59,7 +59,7 @@ from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
 import openai_costs
 import tools
-from tools import click_element, look_screen, play_game, read_window, scrape_page
+from tools import click_element, draft_tool, look_screen, play_game, read_file, read_window, scrape_page
 from tts import TtsWorker
 from turns import TurnManager
 from vad import VadWorker
@@ -228,10 +228,14 @@ def main() -> None:
         # Transcripts go through the turn manager first: it merges chunks of one
         # thought and only hands the finished turn to the brain.
         vad.speech_started.connect(turns.on_speech_started)
+        vad.speech_started.connect(lambda: brain.on_speech_started() if not turns.suspended else None)
+        vad.speech_started.connect(lambda: cue.cancel() if not turns.suspended else None)
         vad.speech_ended.connect(turns.on_speech_ended)
         vad.speech_dropped.connect(turns.on_speech_dropped)
+        vad.speech_dropped.connect(lambda: brain.on_speech_aborted() if not turns._pending else None)
         stt.transcript_ready.connect(turns.on_transcript)
         stt.no_transcript.connect(turns.on_no_transcript)
+        stt.no_transcript.connect(lambda: brain.on_speech_aborted() if not turns._pending else None)
         turns.turn_ready.connect(brain.ask)
         turns.turn_ready.connect(tts.warm_up)   # wake the cloud voice while the brain is thinking
         # Reaction clips: if the brain has not started answering after a moment, play a short
@@ -246,8 +250,10 @@ def main() -> None:
         # Spoken confirmation: a risky tool blocks the brain's thread while Q asks out loud (tts.speak) and my next
         # turn goes to the gate instead of the brain. The island shows the question as a chip.
         brain.confirm_fn = gate.request
+        draft_tool.confirm_fn = gate.request               # Phase 4: require spoken confirmation after audit + subprocess tests
         look_screen.listening = lambda: island.listening   # hard gate: no screen capture while Q is paused
         read_window.listening = lambda: island.listening   # hard gate: no window reading and no clicks while Q is paused
+        read_file.listening = lambda: island.listening     # hard gate: no local file/log reading while Q is paused
         scrape_page.listening = lambda: island.listening   # hard gate: no scraping while Q is paused (click_element uses this flag too)
         turns.interceptor = gate.try_answer
         turns.short_answer_mode = gate.waiting_for_answer

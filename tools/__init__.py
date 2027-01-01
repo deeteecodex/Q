@@ -13,15 +13,78 @@ in OUR code, never in the model. run_tool() never raises: every failure comes ba
 model can tell me in words.
 """
 
+import importlib.util
 import json
+import threading
+from pathlib import Path
 
-from . import add_event, add_task, click_element, context_action, delete_item, demo_risky, draft_email, focus_window, list_schedule, list_windows, local_search, look_screen, new_tab_search, open_app, open_url, play_game, press_key, read_window, scrape_page, scroll_window, swipe, type_text, web_search
+from . import add_event, add_task, click_element, context_action, delete_item, demo_risky, draft_email, draft_tool, focus_window, list_schedule, list_windows, local_search, look_screen, new_tab_search, open_app, open_url, play_game, press_key, read_file, read_window, scrape_page, scroll_window, swipe, type_text, web_search
 
-TOOLS = [open_app, open_url, list_windows, focus_window, list_schedule, add_task, add_event, delete_item, draft_email, look_screen, read_window, click_element, context_action, type_text, press_key, swipe, scroll_window, play_game, new_tab_search, scrape_page, web_search, local_search] + ([demo_risky] if demo_risky.ENABLED else [])   # the demo only exists while ENABLED
+_BUILTIN_TOOLS = [open_app, open_url, list_windows, focus_window, list_schedule, add_task, add_event, delete_item, draft_email, draft_tool, look_screen, read_window, read_file, click_element, context_action, type_text, press_key, swipe, scroll_window, play_game, new_tab_search, scrape_page, web_search, local_search] + ([demo_risky] if demo_risky.ENABLED else [])   # the demo only exists while ENABLED
+_BUILTIN_NAMES = frozenset(t.SCHEMA["name"] for t in _BUILTIN_TOOLS if t.SCHEMA.get("type") == "function")
+CUSTOM_TOOLS_DIR = Path(__file__).resolve().parent / "custom"
 
+_REGISTRY_LOCK = threading.RLock()
+_CUSTOM_TOOLS: list = []
+_CUSTOM_NAMES: set[str] = set()
+
+TOOLS = list(_BUILTIN_TOOLS)
 SCHEMAS = [tool.SCHEMA for tool in TOOLS if not getattr(tool, "LOCAL_ONLY", False)]
 _BY_NAME = {tool.SCHEMA["name"]: tool for tool in TOOLS if tool.SCHEMA.get("type") == "function"}  # hosted tools (web_search) are run by OpenAI, not by us
 RUNNABLE = ("read", "safe")            # permission levels that run without asking
+
+
+def builtin_tool_names() -> frozenset[str]:
+    return _BUILTIN_NAMES
+
+
+def custom_tool_names() -> list[str]:
+    with _REGISTRY_LOCK:
+        return sorted(_CUSTOM_NAMES)
+
+
+def reload_custom_tools() -> list[str]:
+    """Safely (re)load approved custom tools from `tools/custom/*.py` via importlib."""
+    loaded_mods: list = []
+    loaded_names: set[str] = set()
+    if CUSTOM_TOOLS_DIR.is_dir():
+        for path in sorted(CUSTOM_TOOLS_DIR.glob("*.py")):
+            if path.name.startswith("_"):
+                continue
+            mod_name = f"tools.custom.{path.stem}"
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, path)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                schema = getattr(mod, "SCHEMA", None)
+                t_name = schema.get("name") if isinstance(schema, dict) else None
+                if (
+                    not t_name
+                    or t_name in _BUILTIN_NAMES
+                    or t_name in loaded_names
+                    or getattr(mod, "PERMISSION", None) not in ("read", "safe", "risky")
+                    or not callable(getattr(mod, "run", None))
+                ):
+                    print(f"[tools] skipped invalid custom tool '{path.name}'")
+                    continue
+                loaded_mods.append(mod)
+                loaded_names.add(t_name)
+            except Exception as exc:
+                print(f"[tools] failed loading custom tool '{path.name}': {exc!r}")
+
+    with _REGISTRY_LOCK:
+        global _CUSTOM_TOOLS, _CUSTOM_NAMES, TOOLS, SCHEMAS, _BY_NAME
+        _CUSTOM_TOOLS = loaded_mods
+        _CUSTOM_NAMES = loaded_names
+        TOOLS = list(_BUILTIN_TOOLS) + list(_CUSTOM_TOOLS)
+        SCHEMAS = [tool.SCHEMA for tool in TOOLS if not getattr(tool, "LOCAL_ONLY", False)]
+        _BY_NAME = {tool.SCHEMA["name"]: tool for tool in TOOLS if tool.SCHEMA.get("type") == "function"}
+    return sorted(loaded_names)
+
+
+reload_custom_tools()
 
 
 def _active_tools(include_hosted: bool = True) -> list:

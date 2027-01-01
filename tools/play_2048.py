@@ -215,35 +215,87 @@ def legal_moves(board: tuple[int, ...]) -> list[tuple[str, tuple[int, ...], int]
     return res
 
 
+_EVAL_CACHE: dict[tuple[int, ...], float] = {}
+_EVAL_CACHE_MAX = 150_000
+_LOG2_TABLE = {0: 0.0, **{1 << k: float(k) for k in range(1, 18)}}
+# Snake-order gradient weights across all 4 corner orientations (exponentially emphasizes corner anchoring).
+_SNAKE_WEIGHTS: tuple[tuple[float, ...], ...] = tuple(
+    tuple(4.0 ** p for p in pat)
+    for pat in (
+        (15, 14, 13, 12, 8, 9, 10, 11, 7, 6, 5, 4, 0, 1, 2, 3),
+        (12, 13, 14, 15, 11, 10, 9, 8, 4, 5, 6, 7, 3, 2, 1, 0),
+        (0, 1, 2, 3, 7, 6, 5, 4, 8, 9, 10, 11, 15, 14, 13, 12),
+        (3, 2, 1, 0, 4, 5, 6, 7, 11, 10, 9, 8, 12, 13, 14, 15),
+    )
+)
+
+
 def _evaluate(board: tuple[int, ...]) -> float:
-    """Fast heuristic: best snake-corner alignment + empty cell bonus + smoothness."""
-    best = 0.0
-    for w in _WEIGHTS:
+    """Grandmaster heuristic (cached): snake gradient, monotonicity, smoothness, merges, corner lock, empties."""
+    hit = _EVAL_CACHE.get(board)
+    if hit is not None:
+        return hit
+
+    logs = [_LOG2_TABLE.get(v) or (math.log2(v) if v else 0.0) for v in board]
+    best_snake = 0.0
+    for w in _SNAKE_WEIGHTS:
         s = 0.0
         for i in range(16):
-            v = board[i]
-            if v:
-                s += v * w[i]
-        if s > best:
-            best = s
+            lv = logs[i]
+            if lv:
+                s += lv * w[i]
+        if s > best_snake:
+            best_snake = s
+
     empties = board.count(0)
+    max_val = max(board)
+    corner_bonus = 35.0 * _LOG2_TABLE.get(max_val, 0.0) if max_val in (board[0], board[3], board[12], board[15]) else -25.0 * _LOG2_TABLE.get(max_val, 0.0)
+
     smooth = 0.0
+    merges = 0
+    mono = [0.0, 0.0, 0.0, 0.0]  # up, down, left, right
     for r in range(4):
         base = r * 4
         for c in range(3):
-            a, b = board[base + c], board[base + c + 1]
+            a, b = logs[base + c], logs[base + c + 1]
             if a and b:
-                smooth -= abs(math.log2(a) - math.log2(b))
+                smooth -= abs(a - b)
+                if a == b:
+                    merges += 1
+            if a > b:
+                mono[2] += b - a
+            elif b > a:
+                mono[3] += a - b
     for c in range(4):
         for r in range(3):
-            a, b = board[r * 4 + c], board[(r + 1) * 4 + c]
+            a, b = logs[r * 4 + c], logs[(r + 1) * 4 + c]
             if a and b:
-                smooth -= abs(math.log2(a) - math.log2(b))
-    return math.log2(best + 1.0) * 18.0 + empties * 22.0 + smooth * 1.4
+                smooth -= abs(a - b)
+                if a == b:
+                    merges += 1
+            if a > b:
+                mono[0] += b - a
+            elif b > a:
+                mono[1] += a - b
+
+    mono_score = max(mono[0], mono[1]) + max(mono[2], mono[3])
+    val = (
+        math.log2(best_snake + 1.0) * 14.0
+        + best_snake * 2.5e-7
+        + empties * 28.0
+        + mono_score * 1.35
+        + smooth * 0.9
+        + merges * 4.5
+        + corner_bonus
+    )
+    if len(_EVAL_CACHE) >= _EVAL_CACHE_MAX:
+        _EVAL_CACHE.clear()
+    _EVAL_CACHE[board] = val
+    return val
 
 
 def choose_best_move(board: tuple[int, ...], depth: int | None = None) -> str | None:
-    """Choose the best direction using expectimax with adaptive depth and memoization."""
+    """Choose the best direction using depth 3-5 expectimax with transposition caching."""
     moves = legal_moves(board)
     if not moves:
         return None
@@ -251,11 +303,16 @@ def choose_best_move(board: tuple[int, ...], depth: int | None = None) -> str | 
         return moves[0][0]
     empties = board.count(0)
     if depth is None:
-        depth = 3 if empties >= 6 else 4
+        if empties <= 2:
+            depth = 5
+        elif empties <= 5:
+            depth = 4
+        else:
+            depth = 3
     cache: dict[tuple[tuple[int, ...], int, bool], float] = {}
 
     def _expect(b: tuple[int, ...], d: int, is_player: bool, prob: float) -> float:
-        if d <= 0 or prob < 0.02:
+        if d <= 0 or prob < 0.004:
             return _evaluate(b)
         key = (b, d, is_player)
         hit = cache.get(key)
@@ -264,22 +321,31 @@ def choose_best_move(board: tuple[int, ...], depth: int | None = None) -> str | 
         if is_player:
             ms = legal_moves(b)
             if not ms:
-                return -1e6
-            val = max(_expect(nb, d - 1, False, prob) for _, nb, _ in ms)
+                val = -1e7
+            else:
+                # Try highest merge-score moves first for better cache locality.
+                ms.sort(key=lambda t: t[2], reverse=True)
+                val = max(_expect(nb, d - 1, False, prob) for _, nb, _ in ms)
         else:
             zero_idxs = [i for i, v in enumerate(b) if v == 0]
             if not zero_idxs:
                 return _evaluate(b)
+            # Evaluate every empty cell when sparse (<= 6) or shallow; cap wide early nodes to 6 spread cells.
             if d >= 2 and len(zero_idxs) > 6:
-                zero_idxs = zero_idxs[::max(1, len(zero_idxs) // 6)][:6]
+                step = max(1, len(zero_idxs) // 6)
+                zero_idxs = zero_idxs[::step][:6]
             inv_n = 1.0 / len(zero_idxs)
             total = 0.0
+            lst = list(b)
             for idx in zero_idxs:
-                lst = list(b)
                 lst[idx] = 2
                 total += 0.9 * _expect(tuple(lst), d - 1, True, prob * 0.9 * inv_n)
-                lst[idx] = 4
-                total += 0.1 * _expect(tuple(lst), d - 1, True, prob * 0.1 * inv_n)
+                if d <= 2 or prob * 0.1 * inv_n >= 0.004:
+                    lst[idx] = 4
+                    total += 0.1 * _expect(tuple(lst), d - 1, True, prob * 0.1 * inv_n)
+                else:
+                    total += 0.1 * _evaluate(tuple(lst))
+                lst[idx] = 0
             val = total * inv_n
         cache[key] = val
         return val

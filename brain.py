@@ -286,6 +286,7 @@ def build_context(memory_block: str = "", hands_mode: bool = False) -> str:
         "When I ask you to scrape, extract, or read an entire web page (including scrolled sections or collapsed FAQs/accordions), "
         "call scrape_page once (pass url=\"\" for the open browser tab) instead of looping scroll_window + read_window; "
         "only fall back to read_window if it says the page is login-walled. "
+        "For local files/crash logs/tracebacks, call read_file (path=\"latest_log\", mode=\"traceback\"). "
         "When I explicitly ask to play, solve, restart, or try again on a game (2048, Wordle, Minesweeper, Sudoku, Dino, Snake), call play_game once (no Hands mode needed). "
         "For hints or questions about a game on screen (e.g. 'help me with this game', 'what move next?'), "
         "use look_screen and advise verbally instead of auto-playing. "
@@ -322,7 +323,22 @@ class BrainWorker(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._jobs: queue.Queue = queue.Queue()    # (generation, text) waiting for the model
-        self._gen = 0                              # bumped by cancel(); older jobs become stale
+        self._gen = 0                              # bumped by cancel() or merge; older jobs become stale
+        self._state_lock = threading.Lock()        # guards in-flight/queued turn state for cancel/merge
+        self._in_flight_gen: int | None = None
+        self._in_flight_text: str | None = None
+        self._in_flight_spoke = False
+        self._in_flight_ran_tool = False
+        self._in_flight_image: bytes | None = None
+        self._pending_text: str | None = None      # queued text not yet picked up by worker (for multi-chunk merges)
+        self._user_speaking = False                # True when VAD heard me start talking while Q was still thinking
+        self._held_text: str | None = None         # Turn 1 text held while waiting for my continuation
+        self._held_image: bytes | None = None      # Turn 1 circled crop held while waiting for my continuation
+        self._held_sentences: list[str] = []       # Turn 1 sentences withheld from TTS while I'm still talking
+        self._held_sources: list[dict] = []        # Turn 1 web sources withheld while I'm still talking
+        self._held_reply_text: str | None = None   # full speakable reply text for history if false alarm flushes
+        self._held_finished = False                # True if Turn 1 finished streaming while held
+        self._held_no_reply = False                # True if Turn 1 ended with no_reply while held
         self._history: list[dict] = []             # only ever touched by the worker thread
         self._memory = MemoryStore()               # long-term memory: facts, summary, saved conversation
         self._curator = MemoryCurator(self._memory)   # background thread: decides what is worth remembering
@@ -341,9 +357,148 @@ class BrainWorker(QObject):
         self._curator.start()
         self._thread.start()
 
+    def _clear_held_locked(self) -> None:
+        self._user_speaking = False
+        self._held_text = None
+        self._held_image = None
+        self._held_sentences = []
+        self._held_sources = []
+        self._held_reply_text = None
+        self._held_finished = False
+        self._held_no_reply = False
+
+    def on_speech_started(self) -> None:
+        """Called when VAD hears me start speaking again. If Q is still thinking (hasn't spoken
+        or run a tool yet), hold any outgoing reply so TTS never talks over me or mutes the mic
+        before my continuation arrives and merges."""
+        with self._state_lock:
+            can_hold = (
+                self._pending_text is not None
+                or (
+                    self._in_flight_text is not None
+                    and not self._in_flight_spoke
+                    and not self._in_flight_ran_tool
+                )
+            )
+            if can_hold:
+                if not self._user_speaking:
+                    print("[brain] user spoke while thinking — holding reply for merge")
+                self._user_speaking = True
+                if self._in_flight_text is not None and self._held_text is None:
+                    self._held_text = self._in_flight_text
+                    self._held_image = self._in_flight_image
+
+    def on_speech_aborted(self) -> None:
+        """Called when a mid-think speech_started turned out to be a cough/blip or empty STT.
+        Releases any held Turn 1 reply immediately without making another LLM call."""
+        with self._state_lock:
+            if not self._user_speaking:
+                return
+            self._user_speaking = False
+            sents = list(self._held_sentences)
+            sources = list(self._held_sources)
+            finished = self._held_finished
+            no_reply = self._held_no_reply
+            u_text = self._held_text
+            r_text = self._held_reply_text
+            self._clear_held_locked()
+            if sents or finished or no_reply:
+                if self._in_flight_gen is not None:
+                    self._in_flight_spoke = bool(sents)
+        if not (sents or finished or no_reply):
+            return
+        print(f"[brain] speech aborted — releasing held reply ({len(sents)} sentence(s))")
+        for s in sents:
+            self.sentence_ready.emit(s)
+        if finished and sents and u_text and r_text is not None:
+            self._commit_history(u_text, r_text, sources)
+            self.reply_finished.emit()
+        elif finished:
+            self.reply_finished.emit()
+        elif no_reply:
+            self.no_reply.emit()
+
+    def _commit_history(self, user_text: str, reply_text: str, sources: list[dict]) -> None:
+        self._history += [
+            {"role": "user", "content": user_text},
+            {"role": "assistant", "content": reply_text},
+        ]
+        if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
+            dropped = self._history[:-MAX_HISTORY_MESSAGES]
+            self._history = self._history[-MAX_HISTORY_MESSAGES:]
+            self._curator.fold(dropped)
+        self._memory.save_history(self._history)
+        self._curator.note_exchange(user_text, reply_text)
+        if sources:
+            unique = list({s["url"]: s for s in sources}.values())
+            for source in unique:
+                print(f"[sources] {source['title']} -> {source['url']}")
+            self.sources_ready.emit(unique)
+
     def ask(self, text: str) -> None:
-        """Queue what I said and return immediately."""
-        self._jobs.put((self._gen, text))
+        """Queue what I said and return immediately.
+
+        If a previous turn is still thinking (or its reply was held while I kept speaking)
+        and has not started speaking or run a tool yet, cancel/drop it and merge both phrases
+        into one turn so Q never double-replies.
+        """
+        new_text = (text or "").strip()
+        if not new_text:
+            return
+        with self._state_lock:
+            # 1) Merge with a turn already queued but not started yet.
+            if self._pending_text is not None:
+                merged = f"{self._pending_text} {new_text}".strip()
+                self._gen += 1
+                self._drain_jobs_locked()
+                self._clear_held_locked()
+                self._pending_text = merged
+                self._jobs.put((self._gen, merged))
+                print(f"[brain] merged queued turn -> {merged!r}")
+                return
+            # 2) Cancel & merge with an in-flight OR held turn that hasn't spoken or run a tool yet.
+            prev_text = None
+            saved_img = None
+            if (
+                self._in_flight_text is not None
+                and not self._in_flight_spoke
+                and not self._in_flight_ran_tool
+            ):
+                prev_text = self._in_flight_text
+                saved_img = self._in_flight_image
+            elif self._user_speaking and self._held_text is not None:
+                prev_text = self._held_text
+                saved_img = self._held_image
+            if prev_text is not None:
+                merged = f"{prev_text} {new_text}".strip()
+                self._gen += 1
+                self._drain_jobs_locked()
+                self._clear_held_locked()
+                if saved_img is not None and self._image is None:
+                    self._image = [saved_img, time.monotonic(), 1]
+                self._in_flight_gen = None
+                self._in_flight_text = None
+                self._in_flight_spoke = False
+                self._in_flight_ran_tool = False
+                self._in_flight_image = None
+                self._pending_text = merged
+                self._jobs.put((self._gen, merged))
+                print(f"[brain] cancelled & merged turn -> {merged!r}")
+                return
+            # 3) Otherwise queue normally (idle, or prior turn already speaking / executing tools).
+            self._clear_held_locked()
+            self._pending_text = new_text
+            self._jobs.put((self._gen, new_text))
+
+    def _drain_jobs_locked(self) -> None:
+        try:
+            while True:
+                item = self._jobs.get_nowait()
+                if item is None:
+                    self._jobs.put(None)   # preserve stop sentinel
+                    break
+        except queue.Empty:
+            pass
 
     def attach_image(self, jpeg: bytes) -> None:
         """Hold a circled crop (in memory only). It rides along with my next spoken turn(s), so "what does this say"
@@ -417,12 +572,16 @@ class BrainWorker(QObject):
 
     def cancel(self) -> None:
         """Stop the reply in flight and forget anything queued (same trick as tts.cancel)."""
-        self._gen += 1
-        try:
-            while True:
-                self._jobs.get_nowait()
-        except queue.Empty:
-            pass
+        with self._state_lock:
+            self._gen += 1
+            self._in_flight_gen = None
+            self._in_flight_text = None
+            self._in_flight_spoke = False
+            self._in_flight_ran_tool = False
+            self._in_flight_image = None
+            self._pending_text = None
+            self._clear_held_locked()
+            self._drain_jobs_locked()
 
     def stop(self) -> None:
         self._jobs.put(None)               # sentinel: tells the worker loop to exit
@@ -451,8 +610,15 @@ class BrainWorker(QObject):
             if job is None:
                 break
             gen, user_text = job
-            if gen != self._gen:
-                continue                   # cancelled while waiting in the queue
+            with self._state_lock:
+                if gen != self._gen:
+                    continue               # cancelled while waiting in the queue
+                self._pending_text = None
+                self._in_flight_gen = gen
+                self._in_flight_text = user_text
+                self._in_flight_spoke = False
+                self._in_flight_ran_tool = False
+                self._in_flight_image = None
             if self._reload_backend_req:
                 self._reload_backend_req = False
                 try:
@@ -464,7 +630,16 @@ class BrainWorker(QObject):
                     print(f"[brain] switched backend -> {backend.config.provider}: {backend.config.label()}")
                 except Exception as exc:
                     print(f"[brain] backend switch failed: {exc!r}")
-            self._answer(backend, gen, user_text)
+            try:
+                self._answer(backend, gen, user_text)
+            finally:
+                with self._state_lock:
+                    if self._in_flight_gen == gen:
+                        self._in_flight_gen = None
+                        self._in_flight_text = None
+                        self._in_flight_spoke = False
+                        self._in_flight_ran_tool = False
+                        self._in_flight_image = None
 
     def _warm_worker(self, backend) -> None:
         """A tiny request with the real tools attached, so the connection is warm before my first turn."""
@@ -488,6 +663,12 @@ class BrainWorker(QObject):
             self._clear_history_req = False
             self._history = []             # I asked Q to forget everything or cleared chat history
         image = self._take_image()         # a circled crop, if I circled something and then asked
+        if image is not None:
+            with self._state_lock:
+                if self._in_flight_gen == gen:
+                    self._in_flight_image = image
+                    if self._user_speaking and self._held_text == user_text:
+                        self._held_image = image
         self.turn_started.emit()
         base_score, _ = complexity_score(user_text, has_image=(image is not None))
         is_simple_single = (
@@ -534,6 +715,13 @@ class BrainWorker(QObject):
             if fp is not None:
                 fp_name, fp_args = fp
                 t_fp = time.perf_counter()
+                with self._state_lock:
+                    if gen != self._gen:
+                        read_window.auto_refresh = False
+                        print("[brain] cancelled")
+                        return
+                    if self._in_flight_gen == gen:
+                        self._in_flight_ran_tool = True
                 self.tool_started.emit(fp_name)
                 fp_res = tools.run_tool(fp_name, fp_args, confirm=self.confirm_fn, auto_ok=_auto_ok)
                 print(f"[fast] {fp_name}({fp_args}) -> {fp_res} ({time.perf_counter() - t_fp:.2f}s, 0 API calls)")
@@ -605,12 +793,28 @@ class BrainWorker(QObject):
                 if first_sentence is None:
                     first_sentence = now
                     print(f"[brain] first sentence ready at {now:.2f}s")   # printed now, so the log reads in order
+                if gen != self._gen:
+                    return
+                with self._state_lock:
+                    if gen != self._gen:
+                        return
+                    if self._user_speaking:
+                        self._held_text = user_text
+                        self._held_image = image
+                        self._held_sentences.append(spoken)
+                        spoke = True
+                        continue
+                    if self._in_flight_gen == gen:
+                        self._in_flight_spoke = True
                 self.sentence_ready.emit(spoken)
                 spoke = True
 
         def _on_web_search() -> None:
             nonlocal searched_this_turn, ack_sent
             searched_this_turn = True
+            with self._state_lock:
+                if self._in_flight_gen == gen:
+                    self._in_flight_ran_tool = True
             if not ack_sent:                     # the hosted search is starting: play the ack clip
                 ack_sent = True
                 self.tool_started.emit("web_search")
@@ -655,8 +859,22 @@ class BrainWorker(QObject):
                 # run the tools, and go round again so the model can report the result in words.
                 tail = speakable(buffer)
                 if tail:
-                    self.sentence_ready.emit(tail)
-                    spoke = True
+                    emit_tail = False
+                    with self._state_lock:
+                        if gen != self._gen:
+                            break
+                        if self._user_speaking:
+                            self._held_text = user_text
+                            self._held_image = image
+                            self._held_sentences.append(tail)
+                            spoke = True
+                        else:
+                            if self._in_flight_gen == gen:
+                                self._in_flight_spoke = True
+                            emit_tail = True
+                    if emit_tail:
+                        self.sentence_ready.emit(tail)
+                        spoke = True
                 buffer = ""
                 if not ack_sent:
                     ack_sent = True
@@ -664,6 +882,11 @@ class BrainWorker(QObject):
                 input_items += stream_res.replay_items
                 for call in calls:
                     t_tool = time.perf_counter()
+                    with self._state_lock:
+                        if gen != self._gen:
+                            break
+                        if self._in_flight_gen == gen:
+                            self._in_flight_ran_tool = True
                     if call.name == "open_url" and searched_this_turn:
                         if self.confirm_fn is None:
                             result = "Refused: will not open a link automatically after a web search. Nothing was opened."
@@ -679,8 +902,8 @@ class BrainWorker(QObject):
                     last_result = result
                     self.tool_finished.emit(call.name, result)   # the island card shows a chip for it
                     input_items.append(backend.format_tool_output(call.id, result))
-                    if result.startswith(("Failed", "Not installed", "Not found", "Error", "Refused")):
-                        escalate_next = True   # escalate to smart tier only when a tool actually stumbled
+                    if result.startswith(("Failed", "Not installed", "Not found", "Error")):
+                        escalate_next = True   # escalate to smart tier only when a tool actually stumbled (not policy Refused:)
                         escalate_reason = f"tool error ({call.name})"
                     if call.name == "read_window":
                         read_streak += 1
@@ -731,7 +954,20 @@ class BrainWorker(QObject):
         if tail:
             if first_sentence is None:
                 first_sentence = time.perf_counter() - t0
-            self.sentence_ready.emit(tail)
+            hold_tail = False
+            with self._state_lock:
+                if gen != self._gen:
+                    print("[brain] cancelled")
+                    return
+                if self._user_speaking:
+                    self._held_text = user_text
+                    self._held_image = image
+                    self._held_sentences.append(tail)
+                    hold_tail = True
+                elif self._in_flight_gen == gen:
+                    self._in_flight_spoke = True
+            if not hold_tail:
+                self.sentence_ready.emit(tail)
             spoke = True
 
         total = time.perf_counter() - t0
@@ -740,21 +976,27 @@ class BrainWorker(QObject):
                   f"{first_sentence if first_sentence is not None else total:.2f}s | total {total:.2f}s")
 
         if spoke:
-            self._history += [
-                {"role": "user", "content": user_text},
-                {"role": "assistant", "content": speakable(reply)},
-            ]
-            if len(self._history) > MAX_HISTORY_MESSAGES + FOLD_BATCH:
-                dropped = self._history[:-MAX_HISTORY_MESSAGES]      # the oldest messages...
-                self._history = self._history[-MAX_HISTORY_MESSAGES:]
-                self._curator.fold(dropped)                          # ...get folded into the summary
-            self._memory.save_history(self._history)
-            self._curator.note_exchange(user_text, speakable(reply))    # may contain a fact worth keeping
-            if sources:
-                unique = list({s["url"]: s for s in sources}.values())
-                for source in unique:
-                    print(f"[sources] {source['title']} -> {source['url']}")
-                self.sources_ready.emit(unique)       # main.py's HereCue holds them and queues a 'here' clip; the toast sweeps in when it plays
+            clean_reply = speakable(reply)
+            with self._state_lock:
+                if gen != self._gen:
+                    print("[brain] cancelled")
+                    return
+                if self._user_speaking:
+                    self._held_text = user_text
+                    self._held_image = image
+                    self._held_reply_text = clean_reply
+                    self._held_sources = list(sources)
+                    self._held_finished = True
+                    print("[brain] reply finished while user still speaking — holding for merge")
+                    return
+            self._commit_history(user_text, clean_reply, sources)
             self.reply_finished.emit()
         else:
+            with self._state_lock:
+                if gen != self._gen:
+                    print("[brain] cancelled")
+                    return
+                if self._user_speaking:
+                    self._held_no_reply = True
+                    return
             self.no_reply.emit()

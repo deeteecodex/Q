@@ -116,8 +116,6 @@ def _is_non_game_window(title: str) -> str | None:
     low = (title or "").lower()
     if not low:
         return None
-    if "killer" in low and "sudoku" in low:
-        return "Killer Sudoku uses dashed cage sums, which my classic 9x9 Sudoku solver does not support yet."
     for bad in _NON_GAME_TITLE_PARTS:
         if bad in low:
             return f"'{title}' looks like an image viewer or editor, not a live Sudoku game."
@@ -302,6 +300,261 @@ def solve_sudoku(grid: list[list[int]]) -> list[list[int]] | None:
             boxes[b] &= ~bit
 
         _undo(filled)
+        return False
+
+    return board if _search() else None
+
+
+# ---- Killer Sudoku Cage Validator, Parser & Solver ---------------------------
+
+def validate_killer_cages(cages: list[tuple[int, list[tuple[int, int]]]]) -> str | None:
+    """Validate a Killer Sudoku cage partition (including exact sum == 405). Returns error string or None."""
+    if not cages:
+        return "no cages provided"
+    seen: set[tuple[int, int]] = set()
+    total = 0
+    for idx, (target, cells) in enumerate(cages, start=1):
+        k = len(cells)
+        if k < 1 or k > 9:
+            return f"cage #{idx} has invalid size {k} (must be 1..9)"
+        min_sum = k * (k + 1) // 2
+        max_sum = k * (19 - k) // 2
+        if not (min_sum <= target <= max_sum):
+            return f"cage #{idx} sum {target} is impossible for {k} unique digit(s) (valid {min_sum}..{max_sum})"
+        for r, c in cells:
+            if not (0 <= r < 9 and 0 <= c < 9):
+                return f"cage #{idx} has out-of-bounds cell ({r},{c})"
+            if (r, c) in seen:
+                return f"cell ({r},{c}) appears in more than one cage"
+            seen.add((r, c))
+        total += target
+    if len(seen) != 81:
+        return f"cages cover {len(seen)}/81 cells"
+    if total != 405:
+        return f"cage sum total is {total}, expected 405"
+    return None
+
+
+def parse_killer_cages_json(raw: str) -> tuple[list[tuple[int, list[tuple[int, int]]]] | None, str | None]:
+    """Parse JSON list of {'sum': int, 'cells': [[r, c], ...]} into validated Killer Sudoku cages."""
+    text = (raw or "").strip()
+    start = text.find("[")
+    end = text.rfind("]")
+    if start < 0 or end <= start:
+        return None, "no JSON array found"
+    try:
+        arr = json.loads(text[start:end + 1])
+    except Exception as exc:
+        return None, f"invalid JSON ({exc})"
+    if not isinstance(arr, list):
+        return None, "JSON root is not a list"
+    cages: list[tuple[int, list[tuple[int, int]]]] = []
+    for idx, item in enumerate(arr, start=1):
+        if not isinstance(item, dict) or "sum" not in item or "cells" not in item:
+            return None, f"cage #{idx} missing 'sum' or 'cells'"
+        try:
+            target = int(item["sum"])
+            cells = [(int(rc[0]), int(rc[1])) for rc in item["cells"]]
+        except Exception:
+            return None, f"cage #{idx} has invalid sum/cell coordinates"
+        cages.append((target, cells))
+    err = validate_killer_cages(cages)
+    if err is not None:
+        return None, err
+    return cages, None
+
+
+def _vision_read_killer_cages(
+    img: np.ndarray,
+    board_rect: tuple[int, int, int, int],
+    error_hint: str = "",
+) -> tuple[list[tuple[int, list[tuple[int, int]]]] | None, str | None]:
+    """Read dashed Killer Sudoku cages and corner sums via one-shot high-detail vision."""
+    try:
+        import vision
+        l, t, r, b = board_rect
+        pad = 8
+        crop = Image.fromarray(img[max(0, t - pad):min(img.shape[0], b + pad), max(0, l - pad):min(img.shape[1], r + pad)])
+        jpeg = vision._to_jpeg(crop, 1024)
+        extra = f"\nPrevious read failed validation: {error_hint}. Fix the missing/overlapping cells or misread sum." if error_hint else ""
+        prompt = (
+            "Read all dashed cages in this 9x9 Killer Sudoku puzzle. Rows and columns are 0-indexed (0..8). "
+            "Every cell must belong to exactly one cage, and the sum of all cage totals must equal 405. "
+            f"{extra}\n"
+            'Reply ONLY with a JSON array like [{"sum":15,"cells":[[0,0],[0,1]]}, ...].'
+        )
+        ans = vision.ask(jpeg, prompt, detail="high")
+        return parse_killer_cages_json(ans or "")
+    except Exception as exc:
+        return None, str(exc)
+
+
+def solve_killer_sudoku(
+    cages: list[tuple[int, list[tuple[int, int]]]],
+    grid: list[list[int]] | None = None,
+) -> list[list[int]] | None:
+    """Solve a Killer Sudoku given validated cages (total == 405) and optional given clues."""
+    if validate_killer_cages(cages) is not None:
+        return None
+    board = [row[:] for row in grid] if grid is not None else [[0] * 9 for _ in range(9)]
+    if find_conflicts(board):
+        return None
+
+    rows = [0] * 9
+    cols = [0] * 9
+    boxes = [0] * 9
+    cell_cage = [[-1] * 9 for _ in range(9)]
+    cage_targets: list[int] = []
+    cage_cells: list[list[tuple[int, int]]] = []
+    cage_used: list[int] = []
+    cage_sum: list[int] = []
+    cage_rem: list[int] = []
+
+    for ci, (target, cells) in enumerate(cages):
+        cage_targets.append(target)
+        cage_cells.append(cells)
+        used = 0
+        s = 0
+        rem = 0
+        for r, c in cells:
+            cell_cage[r][c] = ci
+            d = board[r][c]
+            if d < 0 or d > 9:
+                return None
+            if d:
+                bit = _BIT[d]
+                if used & bit:
+                    return None
+                used |= bit
+                s += d
+                rows[r] |= bit
+                cols[c] |= bit
+                boxes[_box_idx(r, c)] |= bit
+            else:
+                rem += 1
+        if s > target or (rem == 0 and s != target):
+            return None
+        cage_used.append(used)
+        cage_sum.append(s)
+        cage_rem.append(rem)
+
+    combos_cache: dict[tuple[int, int], list[int]] = {}
+
+    def _valid_cage_mask(ci: int) -> int:
+        rem = cage_rem[ci]
+        need = cage_targets[ci] - cage_sum[ci]
+        if rem == 0:
+            return 0 if need == 0 else -1
+        if rem == 1:
+            if 1 <= need <= 9 and not (cage_used[ci] & _BIT[need]):
+                return _BIT[need]
+            return -1
+        key = (rem, need)
+        combos = combos_cache.get(key)
+        if combos is None:
+            combos = []
+            def _gen(start_d: int, left: int, target_s: int, mask: int) -> None:
+                if left == 0:
+                    if target_s == 0:
+                        combos.append(mask)
+                    return
+                for d in range(start_d, 10):
+                    if d > target_s:
+                        break
+                    _gen(d + 1, left - 1, target_s - d, mask | _BIT[d])
+            _gen(1, rem, need, 0)
+            combos_cache[key] = combos
+        used = cage_used[ci]
+        union_mask = 0
+        for m in combos:
+            if not (m & used):
+                union_mask |= m
+        return union_mask if union_mask else -1
+
+    def _cell_cands(r: int, c: int) -> int:
+        ci = cell_cage[r][c]
+        cm = _valid_cage_mask(ci)
+        if cm <= 0:
+            return 0
+        return cm & _ALL_MASK & ~(rows[r] | cols[c] | boxes[_box_idx(r, c)] | cage_used[ci])
+
+    def _place(r: int, c: int, d: int) -> None:
+        bit = _BIT[d]
+        ci = cell_cage[r][c]
+        board[r][c] = d
+        rows[r] |= bit
+        cols[c] |= bit
+        boxes[_box_idx(r, c)] |= bit
+        cage_used[ci] |= bit
+        cage_sum[ci] += d
+        cage_rem[ci] -= 1
+
+    def _unplace(r: int, c: int, d: int) -> None:
+        bit = _BIT[d]
+        ci = cell_cage[r][c]
+        board[r][c] = 0
+        rows[r] &= ~bit
+        cols[c] &= ~bit
+        boxes[_box_idx(r, c)] &= ~bit
+        cage_used[ci] &= ~bit
+        cage_sum[ci] -= d
+        cage_rem[ci] += 1
+
+    def _search() -> bool:
+        placed: list[tuple[int, int, int]] = []
+        changed = True
+        while changed:
+            changed = False
+            for r in range(9):
+                for c in range(9):
+                    if board[r][c] != 0:
+                        continue
+                    cands = _cell_cands(r, c)
+                    if cands == 0:
+                        for pr, pc, pd in reversed(placed):
+                            _unplace(pr, pc, pd)
+                        return False
+                    if cands & (cands - 1) == 0:
+                        d = cands.bit_length() - 1
+                        _place(r, c, d)
+                        placed.append((r, c, d))
+                        changed = True
+
+        best_r = best_c = -1
+        best_cands = 0
+        best_cnt = 10
+        for r in range(9):
+            for c in range(9):
+                if board[r][c] == 0:
+                    cands = _cell_cands(r, c)
+                    if cands == 0:
+                        for pr, pc, pd in reversed(placed):
+                            _unplace(pr, pc, pd)
+                        return False
+                    cnt = cands.bit_count()
+                    if cnt < best_cnt:
+                        best_cnt = cnt
+                        best_r, best_c, best_cands = r, c, cands
+                        if cnt == 2:
+                            break
+            if best_cnt == 2:
+                break
+
+        if best_r == -1:
+            return True
+
+        cands = best_cands
+        while cands:
+            bit = cands & -cands
+            cands ^= bit
+            d = bit.bit_length() - 1
+            _place(best_r, best_c, d)
+            if _search():
+                return True
+            _unplace(best_r, best_c, d)
+
+        for pr, pc, pd in reversed(placed):
+            _unplace(pr, pc, pd)
         return False
 
     return board if _search() else None
@@ -989,26 +1242,42 @@ def run(delay_ms: int = 45, visual_cursor: bool = True) -> str:
     if board_rect is None:
         return "Failed: could not find a live 9x9 Sudoku grid. Make sure the full board is visible, then try again."
 
-    clues, filled_mask, reader = read_sudoku_clues(img, board_rect)
-    if clues is None:
-        return "Failed: could not read a valid, solvable Sudoku puzzle from the board. Make sure digits are clear and unobstructed."
-
-    givens_count = sum(1 for r in range(9) for c in range(9) if clues[r][c] != 0)
-    if givens_count < 17:
-        return (
-            f"Refused: only {givens_count} clue(s) detected — a valid classic 9x9 Sudoku needs at least 17 clues "
-            "(this may be Killer Sudoku or an unsupported variant)."
-        )
-
-    empty_cells = [(r, c) for r in range(9) for c in range(9) if clues[r][c] == 0]
-    if not empty_cells:
-        return "This Sudoku board is already filled."
-
+    is_killer = "killer" in title.lower()
+    solved = None
+    clues = None
+    reader = ""
+    empty_cells: list[tuple[int, int]] = []
     t_solve = time.perf_counter()
-    solved = solve_sudoku(clues)
+
+    if not is_killer:
+        clues, filled_mask, reader = read_sudoku_clues(img, board_rect)
+        if clues is not None:
+            givens_count = sum(1 for r in range(9) for c in range(9) if clues[r][c] != 0)
+            if givens_count >= 17:
+                empty_cells = [(r, c) for r in range(9) for c in range(9) if clues[r][c] == 0]
+                if not empty_cells:
+                    return "This Sudoku board is already filled."
+                solved = solve_sudoku(clues)
+            else:
+                is_killer = True
+
+    if is_killer:
+        cages, c_err = _vision_read_killer_cages(img, board_rect)
+        if cages is None:
+            cages, c_err = _vision_read_killer_cages(img, board_rect, error_hint=c_err or "")
+        if cages is None:
+            return f"Refused: could not validate Killer Sudoku cages ({c_err})."
+        base_grid = [[0] * 9 for _ in range(9)]
+        clues = base_grid
+        solved = solve_killer_sudoku(cages, base_grid)
+        reader = f"killer-vision ({len(cages)} cages, sum=405)"
+        if solved is None:
+            return "Failed: the parsed Killer Sudoku cages (sum=405) have no valid solution."
+        empty_cells = [(r, c) for r in range(9) for c in range(9) if clues[r][c] == 0]
+
     solve_ms = (time.perf_counter() - t_solve) * 1000.0
-    if solved is None:
-        return "Failed: the detected Sudoku clues have no valid solution."
+    if clues is None or solved is None:
+        return "Failed: could not read a valid, solvable Sudoku puzzle from the board. Make sure digits are clear and unobstructed."
 
     cl, ct, _, _ = clamped
     board_screen = (cl + board_rect[0], ct + board_rect[1], cl + board_rect[2], ct + board_rect[3])
