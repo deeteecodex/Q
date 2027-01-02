@@ -58,6 +58,7 @@ from stt import SttWorker
 from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
 from notes_window import QNotesWindow
+from qsnip import BasketPill, QSnipOverlay
 import openai_costs
 import tools
 from tools import click_element, draft_tool, look_screen, play_game, read_file, read_window, scrape_page
@@ -68,6 +69,7 @@ from vad import VadWorker
 # Change these if they clash with another app's shortcuts.
 TOGGLE_HOTKEY = "<ctrl>+<alt>+<space>"
 QUIT_HOTKEY = "<ctrl>+<alt>+q"
+SNIP_HOTKEY = "<ctrl>+<alt>+s"
 
 # None = system default mic. To list devices, run:  python -m sounddevice
 MIC_DEVICE = None
@@ -152,11 +154,17 @@ def main() -> None:
     QTimer.singleShot(250, notes_win.restore_if_was_open)
     split_pill = SplitPill(island)         # detached companion pill for live timers & quick status
     split_pill.play_sound = sfx.play
-    circle_pill = SplitPill(island, extra_shift_fn=split_pill.active_right_extent)
-    circle_pill.play_sound = sfx.play
-    # Hide floating overlays (not the dock) from screenshots & screen capture; live-togglable in Config.
+    basket_pill = BasketPill(island)       # dual-mode Q-Snip basket (merged in Normal / left mitosis in Welcome)
+    basket_pill.play_sound = sfx.play
+    snip_overlay = QSnipOverlay(basket=basket_pill)
+    snip_overlay.captured.connect(lambda img, rect: basket_pill.add_snip(img, rect))
+    island.snip_requested.connect(snip_overlay.begin)
+    island.snip_folder_requested.connect(basket_pill.open_screenshots_folder)
+    basket_pill.snip_requested.connect(snip_overlay.begin)
+    # Hide floating overlays (not the dock or Q-Notes) from screenshots & screen capture; live-togglable in Config.
     capture_guard = CaptureGuard(enabled=dock.hide_from_capture)
-    capture_guard.register(overlay, island, split_pill, circle_pill, lip, toast, ghost)
+    capture_guard.register(overlay, island, split_pill, basket_pill, basket_pill._preview, basket_pill._toast, lip, toast, ghost)
+    basket_pill.on_ephemeral_show = lambda w: capture_guard.set_excluded(w, capture_guard.enabled)
     dock.hide_from_capture_changed.connect(capture_guard.set_enabled)
     lip_ctrl = PullLipController(lip, dock, island)
     def _open_dock_from_lip() -> None:
@@ -555,75 +563,11 @@ def main() -> None:
         ptt.held_changed.connect(island.set_dictation_held)
         ptt.held_changed.connect(lambda held: sfx.play("ptt_down") if held else None)   # the key was detected: a soft tap
 
-    # Circle to search: the island's second button opens the drawing overlay. The island is raised above it (so it is
-    # not dimmed), shows the hint in its card, and folds the hint away the moment I start drawing.
-    class _CircleSaveBridge(QObject):
-        saved = Signal(int, str)
-        failed = Signal(int, str)
-
-    circle_save_bridge = _CircleSaveBridge()
+    # Circle to search: pure crop-to-Q (zero screenshot save button / Full Screen pill).
+    # Screenshots & clipboard snips now live exclusively in Q-Snip (left-side BasketPill, Ctrl+Alt+S).
     circle_epoch = [0]
     circle_seq = [0]
-    circle_has_box = [False]               # True once the first loop completes (switches Full Screen -> Save once)
-    pending_crop = [None]                  # (seq, lossless PIL crop) held for the "Save" mitosis pill
-    circle_full_shot = [None]              # pre-dim full-screen PIL copy while Circle-to-search is open
-    circle_saving_full = [False]           # True while cancelling overlay because user clicked "Full Screen"
-
-    def _drop_pending_crop(*_) -> None:
-        pending_crop[0] = None
-
-    def _circle_accent_hex() -> str:
-        ar, ag, ab = theme.color("accent")
-        return f"#{ar:02x}{ag:02x}{ab:02x}"
-
-    def _save_image_async(seq: int, img, label: str) -> None:
-        def _save_worker() -> None:
-            try:
-                out_path = vision.save_crop_png(img)
-            except Exception as exc:
-                circle_save_bridge.failed.emit(seq, repr(exc))
-                return
-            circle_save_bridge.saved.emit(seq, str(out_path))
-
-        threading.Thread(target=_save_worker, name=f"circle-save-{label}", daemon=True).start()
-
-    def _on_crop_saved(seq: int, path_str: str) -> None:
-        print(f"[circle] saved screenshot: {path_str}")
-        sfx.play("done")
-        if seq == circle_seq[0]:
-            circle_pill.set_status_pill("Saved", "#7EF2A6", duration_s=2.2)
-
-    def _on_crop_save_failed(seq: int, err: str) -> None:
-        print(f"[circle] could not save screenshot: {err}")
-        sfx.play("error")
-        if seq == circle_seq[0]:
-            circle_pill.set_status_pill("Save failed", "#FF6161", duration_s=2.6)
-
-    circle_save_bridge.saved.connect(_on_crop_saved)
-    circle_save_bridge.failed.connect(_on_crop_save_failed)
-    circle_pill.action_dismissed.connect(_drop_pending_crop)
-
-    def _save_pending_crop() -> None:
-        item = pending_crop[0]
-        pending_crop[0] = None
-        if item is None:
-            return
-        seq, img = item
-        circle.dismiss(keep_crop=True)     # fade out live box; crop remains queued for Q
-        _save_image_async(seq, img, "crop")
-
-    def _save_full_screen() -> None:
-        full_img = circle_full_shot[0]
-        circle_full_shot[0] = None
-        pending_crop[0] = None
-        if full_img is None:
-            circle_pill.dismiss()
-            return
-        circle_seq[0] += 1
-        seq = circle_seq[0]
-        circle_saving_full[0] = True
-        circle.cancel()
-        _save_image_async(seq, full_img, "full")
+    circle_first_box = [True]
 
     def _mute_for_circle() -> None:
         circle_muted[0] = True
@@ -649,62 +593,33 @@ def main() -> None:
     def start_circle() -> None:
         if not island.listening or circle.active:
             return
-        _drop_pending_crop()
-        circle_full_shot[0] = None
-        circle_saving_full[0] = False
-        circle_has_box[0] = False
-        circle_pill.dismiss()
+        circle_first_box[0] = True
         _mute_for_circle()                 # stop mic/VAD & drop partial speech before the overlay opens
         circle.begin()                     # screenshot first, then the dim layer...
-        shot = getattr(circle, "_shot", None)
-        circle_full_shot[0] = shot.copy() if shot is not None else None
         island.begin_circle()              # ...then the island (raised above the overlay) shows the hint
-        circle_pill.start_action(          # mitosis split right away with "Full Screen" above the dim overlay
-            "Full Screen",
-            _save_full_screen,
-            timeout_s=0.0,
-            accent=_circle_accent_hex(),
-            icon="fullscreen",
-        )
-        circle_pill.raise_()
         island.raise_()
-        sfx.play("circle")                 # the sparkle when circle to search starts (not when the circle is sent)
+        sfx.play("circle")                 # sparkle when circle to search starts
 
     def _on_circle_closed(keep_crop: bool) -> None:
-        circle_full_shot[0] = None
-        circle_has_box[0] = False
+        circle_first_box[0] = True
         _resume_after_circle()
         if keep_crop:
-            if circle_pill._mode == "action" and circle_pill._action_cb is not None:
-                circle_pill.update_action("Save", _save_pending_crop, timeout_s=15.0, icon="save")
-            return                         # voice / click outside / Save: keep crop queued & let pill show Saved/countdown
-        if circle_saving_full[0]:
-            circle_saving_full[0] = False  # keep pill open so "Saved" status displays
             return
         circle_epoch[0] += 1
-        _drop_pending_crop()
         if brain is not None:
             brain.clear_image()
-        circle_pill.dismiss()
 
     def _bump_circle_epoch(active: bool = False) -> None:
         if not active:
             circle_epoch[0] += 1
-            _drop_pending_crop()
-            circle_full_shot[0] = None
-            circle_saving_full[0] = False
-            circle_has_box[0] = False
-            circle_pill.dismiss()
+            circle_first_box[0] = True
             if brain is not None:
                 brain.clear_image()
 
     def _on_circle_box_updated(box, shot) -> None:
-        # Fires on loop release AND on every resize/move release: immediately updates both Q's queued crop
-        # and what "Save" writes (zero API calls until the user speaks).
-        circle_full_shot[0] = None
-        circle_saving_full[0] = False
-        first_box = not circle_has_box[0]
-        circle_has_box[0] = True
+        # Pure crop-to-Q: updates the queued vision crop directly (zero API calls until the user speaks).
+        first_box = circle_first_box[0]
+        circle_first_box[0] = False
         circle_seq[0] += 1
         seq = circle_seq[0]
         epoch = circle_epoch[0]
@@ -712,9 +627,7 @@ def main() -> None:
             raw_crop = shot.crop(box)
         except Exception as exc:
             print(f"[circle] could not keep the crop: {exc!r}")
-            circle_pill.dismiss()
             return
-        pending_crop[0] = (seq, raw_crop)
 
         if brain is not None:
             def _crop_worker() -> None:
@@ -730,29 +643,9 @@ def main() -> None:
             if first_box:
                 island.show_notice("Circled. Ask away.")
 
-        if first_box:
-            circle_pill.update_action(
-                "Save",
-                _save_pending_crop,
-                timeout_s=0.0,             # stays ready while live box is open (dismissed on cancel/save/speech-end)
-                accent=_circle_accent_hex(),
-                icon="save",
-            )
-            circle_pill.raise_()
-            island.raise_()
-        else:
-            circle_pill.update_action(
-                "Save",
-                _save_pending_crop,
-                timeout_s=0.0,
-                accent=_circle_accent_hex(),
-                icon="save",
-            )
-
     def _on_speech_started_close_circle(*_) -> None:
         if circle.in_adjust:
-            circle.dismiss(keep_crop=True)  # talking closes the live box automatically (zero Enter/double-click!)
-            circle_pill.dismiss()
+            circle.dismiss(keep_crop=True)  # talking closes the live box automatically
 
     island.circle_requested.connect(start_circle)
     circle.drawing_started.connect(island.collapse_hint)
@@ -998,13 +891,15 @@ def main() -> None:
     reminder_timer.start()
     QTimer.singleShot(8_000, _prime_schedule_cache)
 
-    hotkeys = HotkeyListener(TOGGLE_HOTKEY, QUIT_HOTKEY)
+    hotkeys = HotkeyListener(TOGGLE_HOTKEY, QUIT_HOTKEY, snip_combo=SNIP_HOTKEY)
     hotkeys.toggle_requested.connect(overlay.toggle)
     hotkeys.quit_requested.connect(app.quit)
+    hotkeys.snip_requested.connect(snip_overlay.begin, Qt.ConnectionType.QueuedConnection)
 
     app.aboutToQuit.connect(lip_ctrl.stop)
     app.aboutToQuit.connect(split_pill.close)
-    app.aboutToQuit.connect(circle_pill.close)
+    app.aboutToQuit.connect(basket_pill.close)
+    app.aboutToQuit.connect(snip_overlay.close)
     app.aboutToQuit.connect(dock.close)
     app.aboutToQuit.connect(notes_win.save_now)
     app.aboutToQuit.connect(notes_win.close)

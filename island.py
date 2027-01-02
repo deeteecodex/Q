@@ -56,7 +56,7 @@ except Exception:                          # island.py run alone (no httpx / .en
 
 # ---- Tunables: play with these ------------------------------------------
 FPS = 60
-WIN_W, WIN_H = 680, 222       # the fixed transparent canvas (extra width holds detached confirm blobs on the right)
+WIN_W, WIN_H = 720, 222       # the fixed transparent canvas (extra width holds 4 buttons + confirm blobs)
 TOP_MARGIN_PX = 10            # gap between the top of the screen and the pill
 STIFFNESS = 260.0             # spring k: higher = snappier
 DAMPING = 19.0                # spring c: lower = more overshoot (about 0.6 of critical now)
@@ -85,6 +85,9 @@ CHIP_NAMES = {"click_element": "Click", "context_action": "Context menu", "read_
               "type_text": "Type", "scroll_window": "Scroll"}      # friendlier names on the chips
 BTN2_ZONE = 34.0               # extra room in the resting pill for the circle-to-search button (left of Pause)
 BTN3_ZONE = 34.0              # extra room in the resting pill for the dictation button (left of Circle)
+LEFT_SNIP_ZONE = 38.0         # merged left Q-Snip slot (always visible in Normal mode)
+SNIP_LEAVE_S = 0.28           # grace period before merged left Q-Snip slot closes after cursor leaves
+SNIP_DBLCLICK_MS = 220        # single-click vs double-click disambiguation on the Q-Snip slot
 HINT_BODY_H = 40.0            # height of the card body while it only shows the circle hint
 HINT_MS = 2500                # the hint folds away after this long if I have not started drawing
 CIRCLE_HINT = "Circle what you want to ask about   \u00b7   Esc to cancel"
@@ -228,11 +231,107 @@ def _gist(text: str, n: int = 60) -> str:
     return line if len(line) <= n else line[: n - 1] + "…"
 
 
+def draw_snip_glyph(
+    p: QPainter,
+    cx: float,
+    cy: float,
+    *,
+    hover: float = 0.0,
+    check_prog: float = 0.0,
+    alpha: float = 1.0,
+    active: bool = False,
+    accent_rgb: tuple[int, int, int] = (126, 242, 166),
+    icon_rgb: tuple[int, int, int] = (244, 244, 246),
+) -> None:
+    """Modern minimal Q-Snip viewfinder glyph (4 rounded corner brackets + inner aperture / check morph).
+    Reused by both StatusIsland's merged left slot and BasketPill's Welcome-mode mitosis pill."""
+    if alpha <= 0.01:
+        return
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    check_vis = 0.0
+    if 0.0 < check_prog < 1.0:
+        if check_prog < 0.18:
+            check_vis = check_prog / 0.18
+        elif check_prog > 0.78:
+            check_vis = max(0.0, (1.0 - check_prog) / 0.22)
+        else:
+            check_vis = 1.0
+
+    # 1. Outer 4-corner rounded viewfinder brackets (expand subtly on hover like a smart reticle)
+    spread = 6.4 + 1.3 * hover + 0.9 * check_vis
+    arm = 3.6 + 0.4 * hover
+    corner_r = 2.0
+    if check_vis > 0.05:
+        br_col = QColor(
+            int(icon_rgb[0] + (accent_rgb[0] - icon_rgb[0]) * check_vis),
+            int(icon_rgb[1] + (accent_rgb[1] - icon_rgb[1]) * check_vis),
+            int(icon_rgb[2] + (accent_rgb[2] - icon_rgb[2]) * check_vis),
+            int(248 * alpha),
+        )
+    else:
+        br_col = QColor(icon_rgb[0], icon_rgb[1], icon_rgb[2], int((212 + 43 * max(hover, 1.0 if active else 0.0)) * alpha))
+    p.setPen(QPen(br_col, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            ex, ey = cx + sx * spread, cy + sy * spread
+            bp = QPainterPath()
+            bp.moveTo(ex - sx * arm, ey)
+            bp.lineTo(ex - sx * corner_r, ey)
+            bp.quadTo(ex, ey, ex, ey - sy * corner_r)
+            bp.lineTo(ex, ey - sy * arm)
+            p.drawPath(bp)
+
+    # 2. Inner shutter aperture (fades out cleanly during checkmark confirmation)
+    ap_a = alpha * (1.0 - check_vis)
+    if ap_a > 0.02:
+        p.setPen(Qt.PenStyle.NoPen)
+        inner_r = 2.55 + 0.45 * hover
+        if active or hover > 0.08:
+            glow_a = int((55 * hover + (42 if active else 0)) * ap_a)
+            p.setBrush(QColor(accent_rgb[0], accent_rgb[1], accent_rgb[2], min(140, glow_a)))
+            p.drawEllipse(QPointF(cx, cy), inner_r + 2.4, inner_r + 2.4)
+        fill_col = QColor(
+            accent_rgb[0] if active else icon_rgb[0],
+            accent_rgb[1] if active else icon_rgb[1],
+            accent_rgb[2] if active else icon_rgb[2],
+            int((192 + 63 * hover) * ap_a),
+        )
+        p.setBrush(fill_col)
+        p.drawRoundedRect(QRectF(cx - inner_r, cy - inner_r, inner_r * 2.0, inner_r * 2.0), 1.3, 1.3)
+
+    # 3. Animated emerald checkmark stroke reveal on snip landing / copy confirmation
+    if check_vis > 0.02:
+        draw_u = min(1.0, check_prog / 0.30)
+        p1 = QPointF(cx - 4.2, cy + 0.2)
+        p2 = QPointF(cx - 1.1, cy + 3.2)
+        p3 = QPointF(cx + 4.6, cy - 3.0)
+        cp = QPainterPath(p1)
+        if draw_u <= 0.45:
+            t = draw_u / 0.45
+            cp.lineTo(QPointF(p1.x() + (p2.x() - p1.x()) * t, p1.y() + (p2.y() - p1.y()) * t))
+        else:
+            cp.lineTo(p2)
+            t = (draw_u - 0.45) / 0.55
+            cp.lineTo(QPointF(p2.x() + (p3.x() - p2.x()) * t, p2.y() + (p3.y() - p2.y()) * t))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(accent_rgb[0], accent_rgb[1], accent_rgb[2], int(255 * alpha * check_vis)),
+                      2.05, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(cp)
+
+    p.restore()
+
+
 class StatusIsland(QWidget):
     repel_radius = REPEL_RADIUS          # cutout radius (px) while hovering in welcome_mode
     return_speed = RETURN_SPEED          # smooth lerp rate (per second) back to home when cursor leaves
     listening_changed = Signal(bool)     # the button: False = paused, True = listening again
     circle_requested = Signal()          # the circle-to-search button was clicked
+    snip_requested = Signal()            # the merged left Q-Snip slot was clicked (works even while paused)
+    snip_folder_requested = Signal()     # double/right click on the merged left Q-Snip slot
+    snip_hover_changed = Signal(bool)    # True when merged left Q-Snip slot opens/stays active
     dictation_changed = Signal(bool)     # the dictation button: True = my speech is typed into the focused text box
     confirm_clicked = Signal(bool)       # detached confirm blobs: True = green tick (yes), False = red cross (no)
     hands_mode_changed = Signal(bool)    # hold island 0.75 s: True = entered Eyes & Hands, False = back to normal
@@ -264,6 +363,22 @@ class StatusIsland(QWidget):
         self._welcome_a = 0.0            # 0..1 crossfade opacity of welcome mode content
         self._welcome_a_t = 0.0
         self._mitosis_pull = 0.0          # 0..1 right-edge surface-tension bulge driven by SplitPill
+        self._left_mitosis_pull = 0.0     # 0..1 left-edge surface-tension bulge driven by BasketPill / landing recoil
+        self._left_pull_s = Spring(0.0, k=260.0, c=13.5)   # spring recoil when a snip lands in Normal mode
+        self._left_recoil_active = False
+        self._snip_count = 0
+        self._snip_slot_s = Spring(0.0, k=300.0, c=17.5)   # merged left Q-Snip slot open/close spring (0..1)
+        self._snip_hover_open = False
+        self._snip_ext_active = False
+        self._snip_leave_since = None
+        self._snip_hover = 0.0
+        self._snip_hover_t = 0.0
+        self._snip_pressed = False
+        self._snip_check_t0 = None
+        self._snip_badge_pop_s = Spring(1.0, k=360.0, c=13.5)
+        self._snip_click_timer = QTimer(self)
+        self._snip_click_timer.setSingleShot(True)
+        self._snip_click_timer.timeout.connect(self.snip_requested.emit)
         self._welcome_label = _welcome_greeting()
         # Sweep-up device/status banner state (works seamlessly in Welcome & active modes)
         self._banner_text = ""
@@ -431,8 +546,15 @@ class StatusIsland(QWidget):
         self.hands_mode = False
         self._paused_before_dictate = False
         self._hands_a = 0.0
-        self._pressed = self._pressed2 = self._pressed3 = False
+        self._pressed = self._pressed2 = self._pressed3 = self._snip_pressed = False
         self._pressed_yes = self._pressed_no = False
+        self._snip_hover_open = False
+        self._snip_leave_since = None
+        self._snip_hover_t = 0.0
+        self._snip_slot_s.x = self._snip_slot_s.v = self._snip_slot_s.target = 0.0
+        self._left_mitosis_pull = 0.0
+        self._left_recoil_active = False
+        self._snip_click_timer.stop()
         self._hover_yes_t = self._hover_no_t = 0.0
         self._hold_active = self._hold_fired = False
         self._hold_prog = self._hold_dy = 0.0
@@ -493,6 +615,10 @@ class StatusIsland(QWidget):
             self.hands_mode = False
             self._paused_before_dictate = False
             self._hands_a = 0.0
+            self._left_mitosis_pull = 0.0
+            self._left_recoil_active = False
+            self._snip_slot_s.target = 1.0
+            self._snip_leave_since = None
             self._hold_active = self._hold_fired = False
             self._hold_prog = self._hold_dy = 0.0
             self._burst_t0 = None
@@ -1055,10 +1181,22 @@ class StatusIsland(QWidget):
                     self._apply_targets()    # the text grew a line: let the card follow
             self._update_scroll(now, dt)
         moving = False
-        for s in (self.w_s, self.hd_s, self.h_s, self.r_s):
+        for s in (self.w_s, self.hd_s, self.h_s, self.r_s, self._snip_slot_s, self._snip_badge_pop_s):
             moving = s.step(dt) or moving
+        if self._left_recoil_active:
+            if self._left_pull_s.step(dt):
+                self._left_mitosis_pull = max(-0.5, min(1.25, self._left_pull_s.x))
+                moving = True
+            else:
+                self._left_recoil_active = False
+                self._left_mitosis_pull = 0.0
 
         fading = False
+        if self._snip_check_t0 is not None:
+            if now - self._snip_check_t0 >= 1.15:
+                self._snip_check_t0 = None
+                self._sync_snip_slot_target()
+            fading = True
         old = self._alpha
         self._alpha = _approach(self._alpha, self._alpha_t, (12.0 if self._alpha_t > self._alpha else 9.0) * dt)
         fading = fading or self._alpha != old
@@ -1070,8 +1208,9 @@ class StatusIsland(QWidget):
             self._ca[s] = _approach(old, 1.0 if s == self.state else 0.0, 14.0 * dt)
             fading = fading or self._ca[s] != old
         for name, tname, rate in (("_pm", "_pm_t", 12.0), ("_hover", "_hover_t", 16.0), ("_hover2", "_hover2_t", 16.0),
-                                  ("_hover3", "_hover3_t", 16.0), ("_hover_yes", "_hover_yes_t", 16.0),
-                                  ("_hover_no", "_hover_no_t", 16.0), ("_pa", "_pa_t", 10.0)):
+                                  ("_hover3", "_hover3_t", 16.0), ("_snip_hover", "_snip_hover_t", 16.0),
+                                  ("_hover_yes", "_hover_yes_t", 16.0), ("_hover_no", "_hover_no_t", 16.0),
+                                  ("_pa", "_pa_t", 10.0)):
             old = getattr(self, name)
             setattr(self, name, _approach(old, getattr(self, tname), rate * dt))
             fading = fading or getattr(self, name) != old
@@ -1089,8 +1228,11 @@ class StatusIsland(QWidget):
         welcome_moving = False
         if self.welcome_mode:
             left, top, w, h, _ = self._pill()
-            if abs(w - self._w_seed_size[0]) > 2.0 or abs(h - self._w_seed_size[1]) > 2.0:
-                self._seed_welcome_particles(w, h)
+            # Use the UN-PULLED base size for particle seeding so Welcome-mode left-mitosis stretch
+            # never re-seeds or jiggles all 44 particles!
+            base_w = float(self.w_s.x)
+            if abs(base_w - self._w_seed_size[0]) > 2.0 or abs(h - self._w_seed_size[1]) > 2.0:
+                self._seed_welcome_particles(base_w, h)
             local = QPointF(self.mapFromGlobal(QCursor.pos()))
             inside = QRectF(left - 10.0, top - 10.0, w + 20.0, h + 20.0).contains(local)
             if inside:
@@ -1115,7 +1257,7 @@ class StatusIsland(QWidget):
             if new_r != self._cutout_r or math.hypot(self._cutout_vel.x(), self._cutout_vel.y()) > 10.0:
                 self._cutout_r = new_r
                 welcome_moving = True
-            pcx, pcy = left + w * 0.5, top + h * 0.5
+            pcx, pcy = (WIN_W - base_w) * 0.5 + base_w * 0.5, top + h * 0.5
             repel_bound = float(self.repel_radius) * 1.45
             for pt in self._w_particles:
                 hx, hy, px, py = pt[0], pt[1], pt[2], pt[3]
@@ -1236,16 +1378,21 @@ class StatusIsland(QWidget):
     def _hdr(self) -> float:
         return max(1.0, min(self.hd_s.x, self.h_s.x))
 
-    def _pill(self) -> tuple[float, float, float, float, float]:
-        w, h = max(1.0, self.w_s.x), max(1.0, self.h_s.x)
+    def _pill_parts(self) -> tuple[float, float, float, float, float, float, float, float]:
+        """Return (left, top, w, h, r, snip_ext, left_pull_px, right_pull_px).
+        Expanding the merged left Q-Snip slot shifts ONLY the left edge so text & right buttons never jitter."""
+        snip_ext = max(0.0, LEFT_SNIP_ZONE * self._snip_slot_s.x) if not self.welcome_mode else 0.0
+        left_pull_px = self._left_mitosis_pull * 8.5
+        right_pull_px = self._mitosis_pull * 8.5
+        w = max(1.0, self.w_s.x + snip_ext + left_pull_px + right_pull_px)
+        h = max(1.0, self.h_s.x)
         r = max(0.0, min(self.r_s.x, w / 2, h / 2))
-        return (WIN_W - w) / 2, TOP_MARGIN_PX + self._hold_dy, w, h, r
+        left = (WIN_W - self.w_s.x) / 2 - snip_ext - left_pull_px
+        return left, TOP_MARGIN_PX + self._hold_dy, w, h, r, snip_ext, left_pull_px, right_pull_px
 
     def _pill(self) -> tuple[float, float, float, float, float]:
-        pull_w = self._mitosis_pull * 8.5
-        w, h = max(1.0, self.w_s.x + pull_w), max(1.0, self.h_s.x)
-        r = max(0.0, min(self.r_s.x, w / 2, h / 2))
-        return (WIN_W - self.w_s.x) / 2 - pull_w * 0.08, TOP_MARGIN_PX + self._hold_dy, w, h, r
+        left, top, w, h, r, _se, _lp, _rp = self._pill_parts()
+        return left, top, w, h, r
 
     def split_anchor(self) -> tuple[float, float, float, float, float]:
         """Screen-space anchor: (right_edge_x, header_cy, header_h, welcome_blend, confirm_shift_px)."""
@@ -1262,6 +1409,55 @@ class StatusIsland(QWidget):
             self._dirty = True
             if not self.timer.isActive() and self.isVisible():
                 self.update()
+
+    def set_left_mitosis_pull(self, pull: float) -> None:
+        """Left-edge surface-tension stretch (+1.0) and snap-back recoil (-0.4) for Welcome BasketPill."""
+        val = max(-0.5, min(1.25, float(pull)))
+        if abs(val - self._left_mitosis_pull) > 0.002:
+            self._left_mitosis_pull = val
+            self._dirty = True
+            if not self.timer.isActive() and self.isVisible():
+                self.update()
+
+    def _sync_snip_slot_target(self) -> None:
+        # Normal mode: Q-Snip stays ALWAYS merged on the left of the island (never hides on un-hover).
+        # Welcome mode: hidden inside the island (appears via left liquid-mitosis split on hover).
+        want = 0.0 if self.welcome_mode else 1.0
+        if self._snip_slot_s.target != want:
+            self._snip_slot_s.target = want
+            self._dirty = True
+            self.snip_hover_changed.emit(bool(want > 0.5))
+
+    def set_snip_count(self, n: int) -> None:
+        n = max(0, int(n))
+        prev = self._snip_count
+        self._snip_count = n
+        if n > prev:
+            self._snip_badge_pop_s.x = 1.38
+            self._snip_badge_pop_s.v = 2.4
+            self._snip_badge_pop_s.target = 1.0
+        self._sync_snip_slot_target()
+        self._dirty = True
+
+    def set_snip_external_hover(self, active: bool) -> None:
+        self._snip_ext_active = bool(active)
+        if active:
+            self._snip_leave_since = None
+        self._sync_snip_slot_target()
+
+    def trigger_snip_landing_fx(self) -> None:
+        """Connect screenshot landing directly to the island: left-edge spring recoil + emerald checkmark + badge pop."""
+        self._snip_check_t0 = time.perf_counter()
+        self._snip_badge_pop_s.x = 1.35
+        self._snip_badge_pop_s.v = 3.0
+        self._snip_badge_pop_s.target = 1.0
+        if not self.welcome_mode:
+            self._left_pull_s.x = 0.72
+            self._left_pull_s.v = -6.8
+            self._left_pull_s.target = 0.0
+            self._left_recoil_active = True
+            self._sync_snip_slot_target()
+        self._dirty = True
     def _btn_center(self) -> QPointF:
         left, top, w, _, _ = self._pill()
         hd = self._hdr()
@@ -1291,6 +1487,46 @@ class StatusIsland(QWidget):
         c = self._btn3_center()
         reach = BTN_D / 2 + 4
         return QRectF(c.x() - reach, c.y() - reach, 2 * reach, 2 * reach)
+
+    def _snip_open_enough(self) -> bool:
+        return not self.welcome_mode and self._snip_slot_s.x > 0.35
+
+    def _snip_center(self) -> QPointF:
+        left, top, _w, _h, _r, snip_ext, _lp, _rp = self._pill_parts()
+        hd = self._hdr()
+        return QPointF(left + max(LEFT_SNIP_ZONE * 0.5, snip_ext * 0.5), top + hd * 0.5)
+
+    def _snip_hit(self) -> QRectF:
+        left, top, _w, _h, _r, snip_ext, _lp, _rp = self._pill_parts()
+        hd = self._hdr()
+        return QRectF(left - 2.0, top, max(LEFT_SNIP_ZONE, snip_ext) + 4.0, hd)
+
+    def left_pill_anchor(self) -> tuple[float, float, float, bool]:
+        """Global (left_x, top_y, height, visible) of the pill's LEFT edge for BasketPill."""
+        left, top, _w, _h, _ = self._pill()
+        hd = self._hdr()
+        vis = bool(self.isVisible() and (self.welcome_mode or self._alpha > 0.08))
+        return float(self.x() + left), float(self.y() + top), float(hd), vis
+
+    def snip_anchor_state(self) -> tuple[float, float, float, bool, float, float, float, float, float]:
+        """Global geometry for BasketPill:
+        (left_x, top_y, header_h, visible, welcome_blend, pill_w, snip_slot_cx, snip_slot_cy, base_left_x)."""
+        left, top, w, _h, _r, snip_ext, left_pull_px, _rp = self._pill_parts()
+        hd = self._hdr()
+        vis = bool(self.isVisible() and (self.welcome_mode or self._alpha > 0.08))
+        sc = self._snip_center()
+        base_left = left + left_pull_px
+        return (
+            float(self.x() + left),
+            float(self.y() + top),
+            float(hd),
+            vis,
+            float(self._welcome_a),
+            float(w),
+            float(self.x() + sc.x()),
+            float(self.y() + sc.y()),
+            float(self.x() + base_left),
+        )
 
     def _confirm_blob_centers(self) -> tuple[QPointF, QPointF]:
         """Centres of the two detached confirm circles (green tick, red cross) right of the island header."""
@@ -1368,15 +1604,22 @@ class StatusIsland(QWidget):
 
     def _update_hover(self, local: QPointF, shown: bool, now: float) -> None:
         """Resting the cursor on the island for HOVER_DWELL_S opens the hover panel; leaving closes it. Hovering a reply
-        card keeps it open instead of letting it fold. Never while the circle overlay is open."""
+        card keeps it open instead of letting it fold. Never while the circle overlay is open or over the left Q-Snip icon."""
         left, top, w, h, _ = self._pill()
-        inside = shown and not self._circle_open and not self._hint_active \
+        over_snip_zone = (not self.welcome_mode) and self._snip_open_enough() and self._snip_hit().contains(local)
+        inside = shown and not self._circle_open and not self._hint_active and not over_snip_zone \
             and QRectF(left - 6.0, top - 6.0, w + 12.0, h + 12.0).contains(local)
-        if self._hold_active:                        # holding to toggle Eyes & Hands: never pop the hover panel
+        if self._hold_active or over_snip_zone:      # holding Eyes & Hands or hovering Q-Snip: never pop hover panel
             self._hover_since = None
+            if over_snip_zone and self._panel_open:
+                self._close_panel()
             return
         if inside:
             self._leave_since = None
+            self._snip_leave_since = None
+            if not self._snip_hover_open:
+                self._snip_hover_open = True
+                self._sync_snip_slot_target()
             if self._hover_since is None:
                 self._hover_since = now
             if not self._panel_open and not self._card_open and now - self._hover_since >= HOVER_DWELL_S:
@@ -1386,6 +1629,13 @@ class StatusIsland(QWidget):
                 self._hover_hold = True
         else:
             self._hover_since = None
+            if self._snip_hover_open and not self._snip_ext_active:
+                if self._snip_leave_since is None:
+                    self._snip_leave_since = now
+                elif now - self._snip_leave_since >= SNIP_LEAVE_S:
+                    self._snip_hover_open = False
+                    self._snip_leave_since = None
+                    self._sync_snip_slot_target()
             if self._panel_open:
                 if self._leave_since is None:
                     self._leave_since = now
@@ -1403,6 +1653,7 @@ class StatusIsland(QWidget):
         over1 = shown and self._btn_hit().contains(local)
         over2 = shown and self.listening and self._btn2_hit().contains(local)     # no circle button while paused
         over3 = shown and not self._circle_open and self._btn3_hit().contains(local)
+        over_snip = shown and not self._circle_open and self._snip_open_enough() and self._snip_hit().contains(local)
         c_yes, c_no = self._confirm_blob_centers()
         confirm_live = shown and self._confirm_open and self._confirm_a > 0.25
         over_yes = confirm_live and self._confirm_hit(c_yes).contains(local)
@@ -1410,22 +1661,30 @@ class StatusIsland(QWidget):
         left, top, w, h, _ = self._pill()
         over_pill = shown and self.listening and not self._circle_open and QRectF(left, top, w, h).contains(local)
         self._update_hover(local, shown, time.perf_counter())
-        over = over1 or over2 or over3 or over_yes or over_no
+        over = over1 or over2 or over3 or over_snip or over_yes or over_no
         self._hover_t = 1.0 if over1 else 0.0
         self._hover2_t = 1.0 if over2 else 0.0
         self._hover3_t = 1.0 if over3 else 0.0
+        self._snip_hover_t = 1.0 if over_snip else 0.0
         self._hover_yes_t = 1.0 if over_yes else 0.0
         self._hover_no_t = 1.0 if over_no else 0.0
-        held = self._pressed or self._pressed2 or self._pressed3 or self._pressed_yes or self._pressed_no or self._hold_active
+        held = self._pressed or self._pressed2 or self._pressed3 or self._snip_pressed or self._pressed_yes or self._pressed_no or self._hold_active
         self._set_click_through(not over and not over_pill and not held and not self._panel_hit(local))
         if over != self._hand:
             self._hand = over
             self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event) -> None:
-        if self.welcome_mode or event.button() != Qt.MouseButton.LeftButton:
+        if self.welcome_mode:
             return
         pos = event.position()
+        if event.button() == Qt.MouseButton.RightButton:
+            if not self._circle_open and self._snip_open_enough() and self._snip_hit().contains(pos):
+                self.play_sound("click")
+                self.snip_folder_requested.emit()
+            return
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         c_yes, c_no = self._confirm_blob_centers()
         left, top, w, h, _ = self._pill()
         if self._confirm_open and self._confirm_a > 0.25 and self._confirm_hit(c_yes).contains(pos):
@@ -1443,6 +1702,10 @@ class StatusIsland(QWidget):
         elif not self._circle_open and self._btn3_hit().contains(pos):
             self._pressed3 = True
             self._dirty = True
+        elif not self._circle_open and self._snip_open_enough() and self._snip_hit().contains(pos):
+            self._snip_pressed = True
+            self.play_sound("click")
+            self._dirty = True
         elif self.listening and not self._circle_open and not self._confirm_open and QRectF(left, top, w, h).contains(pos):
             self._hold_active = True
             self._hold_fired = False
@@ -1452,9 +1715,9 @@ class StatusIsland(QWidget):
             self._dirty = True
 
     def mouseReleaseEvent(self, event) -> None:
-        was, was2, was3 = self._pressed, self._pressed2, self._pressed3
+        was, was2, was3, was_snip = self._pressed, self._pressed2, self._pressed3, self._snip_pressed
         was_yes, was_no = self._pressed_yes, self._pressed_no
-        self._pressed = self._pressed2 = self._pressed3 = False
+        self._pressed = self._pressed2 = self._pressed3 = self._snip_pressed = False
         self._pressed_yes = self._pressed_no = False
         self._hold_active = False
         self._hold_fired = False
@@ -1475,6 +1738,24 @@ class StatusIsland(QWidget):
         elif was3 and not self._circle_open and self._btn3_hit().contains(pos):
             self.play_sound("mic_off" if self.dictating else "mic_on")
             self._set_dictating(not self.dictating)
+        elif was_snip and not self._circle_open and self._snip_open_enough() and self._snip_hit().contains(pos):
+            self._snip_click_timer.start(SNIP_DBLCLICK_MS)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and not self.welcome_mode
+            and not self._circle_open
+            and self._snip_open_enough()
+            and self._snip_hit().contains(event.position())
+        ):
+            self._snip_click_timer.stop()
+            self._snip_pressed = False
+            self.play_sound("done")
+            self.trigger_snip_landing_fx()
+            self.snip_folder_requested.emit()
+            return
+        super().mouseDoubleClickEvent(event)
 
     # ---- painting --------------------------------------------------------------------
     def paintEvent(self, event) -> None:
@@ -1484,9 +1765,11 @@ class StatusIsland(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        left, top, w, h, r = self._pill()
+        left, top, w, h, r, snip_ext, left_pull_px, right_pull_px = self._pill_parts()
         hd = self._hdr()
         rect = QRectF(left, top, w, h)
+        content_left = left + snip_ext + left_pull_px
+        content_w = max(1.0, w - snip_ext - left_pull_px - right_pull_px)
 
         # In welcome_mode (or while crossfading out of it): liquid-glass pill + DestinationOut radial cutout
         if self.welcome_mode or self._welcome_a > 0.01:
@@ -1539,13 +1822,15 @@ class StatusIsland(QWidget):
         for state, ca in self._ca.items():
             if ca > 0.01:
                 p.setOpacity(a * ca)
-                self._draw_content(p, state, left, top, w, hd)
+                self._draw_content(p, state, content_left, top, content_w, hd)
         if self._card_a > 0.01:
             p.setOpacity(a * self._card_a)
             self._draw_body(p, left, top, w, h, hd)
         if self._pa > 0.01:
             p.setOpacity(a * self._pa)
             self._draw_panel(p, left, top, w, h, hd)
+        if snip_ext > 1.5:
+            self._draw_merged_snip_slot(p, left, top, snip_ext, hd, a * (1.0 - self._welcome_a))
         p.restore()
 
         btn_a = a * (1.0 - self._welcome_a)
@@ -1553,6 +1838,8 @@ class StatusIsland(QWidget):
             self._draw_button(p, btn_a)
             self._draw_circle_button(p, btn_a)
             self._draw_dictate_button(p, btn_a)
+            if snip_ext > 8.0 and self._snip_count > 0:
+                self._draw_merged_snip_badge(p, left, top, snip_ext, hd, btn_a)
             self._draw_confirm_blobs(p, btn_a)
 
     def _paint_welcome_pill(self, p: QPainter, rect: QRectF, r: float, a: float) -> None:
@@ -1791,7 +2078,7 @@ class StatusIsland(QWidget):
 
         # Draw scattered particles on QPainter(self) AFTER stamping the QImage so they fly outside unclipped
         if hole_frac > 0.01 or any(abs(pt[2] - pt[0]) > 0.25 or abs(pt[3] - pt[1]) > 0.25 for pt in self._w_particles):
-            pcx, pcy = left + w * 0.5, top + h * 0.5
+            pcx, pcy = WIN_W * 0.5, top + h * 0.5
             txt = theme.color("text")
             acc = theme.color("accent")
             p.setPen(Qt.PenStyle.NoPen)
@@ -2150,6 +2437,66 @@ class StatusIsland(QWidget):
         p.drawArc(QRectF(c.x() - 5.4, c.y() - 6.0, 10.8, 11.0), 180 * 16, 180 * 16)       # the holder under it
         p.drawLine(QPointF(c.x(), c.y() + 5.0), QPointF(c.x(), c.y() + 7.6))              # the stem
         p.drawLine(QPointF(c.x() - 2.6, c.y() + 7.6), QPointF(c.x() + 2.6, c.y() + 7.6))  # the base
+
+    def _draw_merged_snip_slot(self, p: QPainter, left: float, top: float, snip_ext: float, hd: float, a: float) -> None:
+        """Merged left-edge Q-Snip slot inside the Normal-mode pill body (zero separate floating blob)."""
+        vis = max(0.0, min(1.0, snip_ext / LEFT_SNIP_ZONE))
+        if vis <= 0.04:
+            return
+        cx = left + snip_ext * 0.52
+        cy = top + hd * 0.5
+        rad = BTN_D * 0.5 + 1.0 * self._snip_hover - (1.4 if self._snip_pressed else 0.0)
+        slot_a = a * (vis ** 1.4) * (0.35 if self._circle_open else 1.0)
+        # Subtle divider separating the merged Q-Snip slot from the island status row
+        div_x = left + snip_ext + 0.5
+        p.setOpacity(a * vis * 0.9)
+        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+        p.drawLine(QPointF(div_x, top + 8.5), QPointF(div_x, top + hd - 8.5))
+
+        # Subtle circular hover highlight + emerald arrival ripple
+        p.setOpacity(slot_a)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, int(12 + 30 * self._snip_hover + (24 if self._snip_pressed else 0))))
+        p.drawEllipse(QPointF(cx, cy), rad, rad)
+
+        check_prog = 0.0
+        if self._snip_check_t0 is not None:
+            check_prog = max(0.0, min(1.0, (time.perf_counter() - self._snip_check_t0) / 1.15))
+            ring_u = min(1.0, check_prog / 0.55)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(126, 242, 166, int((1.0 - ring_u) * 200)), 1.7))
+            rr = rad + ring_u * 7.5
+            p.drawEllipse(QPointF(cx, cy), rr, rr)
+
+        draw_snip_glyph(
+            p, cx, cy,
+            hover=self._snip_hover,
+            check_prog=check_prog,
+            alpha=slot_a,
+            active=(self._snip_count > 0),
+            accent_rgb=tuple(theme.color("success")),
+            icon_rgb=tuple(theme.color("text")),
+        )
+
+    def _draw_merged_snip_badge(self, p: QPainter, left: float, top: float, snip_ext: float, hd: float, a: float) -> None:
+        """Crisp unclipped snip-count pill badge with spring overshoot pop."""
+        vis = max(0.0, min(1.0, snip_ext / LEFT_SNIP_ZONE))
+        scale = max(0.6, min(1.45, self._snip_badge_pop_s.x))
+        cx = left + snip_ext * 0.52 + 8.5
+        cy = top + 6.5
+        r = 6.9 * scale
+        p.save()
+        p.setOpacity(a * vis * (0.45 if self._circle_open else 1.0))
+        p.setPen(QPen(QColor(14, 15, 20, 235), 1.0))
+        p.setBrush(QColor("#F4F4F6"))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        f = QFont(self._font_chip)
+        f.setPixelSize(max(8, int(round(9 * scale))))
+        f.setWeight(QFont.Weight.Bold)
+        p.setFont(f)
+        p.setPen(QColor("#0B0C10"))
+        p.drawText(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), int(Qt.AlignmentFlag.AlignCenter), str(self._snip_count))
+        p.restore()
 
     def _draw_button(self, p: QPainter, a: float) -> None:
         c = self._btn_center()
