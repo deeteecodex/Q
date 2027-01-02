@@ -1341,6 +1341,20 @@ class _AppBlobButton(QPushButton):
             p.drawLine(QPointF(cx + 0.8, cy), QPointF(cx + 9.5, cy))
             p.drawLine(QPointF(cx + 6.0, cy), QPointF(cx + 6.0, cy + 3.5))
             p.drawLine(QPointF(cx + 9.0, cy), QPointF(cx + 9.0, cy + 2.8))
+        elif self._key == "notes":
+            # Crisp folded-corner note sheet with two subtle lines
+            sheet = QPainterPath()
+            sheet.moveTo(cx - 7.5, cy - 9.0)
+            sheet.lineTo(cx + 3.2, cy - 9.0)
+            sheet.lineTo(cx + 7.5, cy - 4.7)
+            sheet.lineTo(cx + 7.5, cy + 9.0)
+            sheet.lineTo(cx - 7.5, cy + 9.0)
+            sheet.closeSubpath()
+            p.drawPath(sheet)
+            p.drawLine(QPointF(cx + 3.2, cy - 9.0), QPointF(cx + 3.2, cy - 4.7))
+            p.drawLine(QPointF(cx + 3.2, cy - 4.7), QPointF(cx + 7.5, cy - 4.7))
+            p.drawLine(QPointF(cx - 4.2, cy - 0.5), QPointF(cx + 4.2, cy - 0.5))
+            p.drawLine(QPointF(cx - 4.2, cy + 3.8), QPointF(cx + 2.0, cy + 3.8))
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -1399,6 +1413,7 @@ class _DraggableAppGrid(QWidget):
         ("gmail", "Gmail", "#5EC8F5"),
         ("gcal", "GCal", "#FF6161"),
         ("cta", "CTA", "#F4F4F6"),
+        ("notes", "Notes", "#C4B5FD"),
         ("keys", "Keys", "#F5B95E"),
     ]
     BTN_W = 148
@@ -1443,10 +1458,12 @@ class _DraggableAppGrid(QWidget):
         w = max(self.width(), self.BTN_W * 3 + self.GAP_X * 2)
         top_y = max(4.0, (self.height() - (self.BTN_H * 2 + self.GAP_Y)) * 0.5)
         if idx < 3:
-            row_w = self.BTN_W * 3 + self.GAP_X * 2
+            row_n = min(3, len(self._order))
+            row_w = self.BTN_W * row_n + self.GAP_X * max(0, row_n - 1)
             x0 = (w - row_w) * 0.5
             return QPointF(x0 + idx * (self.BTN_W + self.GAP_X), top_y)
-        row_w = self.BTN_W * 2 + self.GAP_X
+        row_n = max(1, len(self._order) - 3)
+        row_w = self.BTN_W * row_n + self.GAP_X * max(0, row_n - 1)
         x0 = (w - row_w) * 0.5
         return QPointF(x0 + (idx - 3) * (self.BTN_W + self.GAP_X), top_y + self.BTN_H + self.GAP_Y)
 
@@ -1692,6 +1709,7 @@ class TextFeedDock(QWidget):
     season_changed = Signal(str)
     hide_from_capture_changed = Signal(bool)
     llm_provider_changed = Signal(str)
+    notes_requested = Signal()
     _local_models_ready = Signal(list)
     closed = Signal()
 
@@ -2112,6 +2130,10 @@ class TextFeedDock(QWidget):
         return page
 
     def _open_app(self, key: str) -> None:
+        if key == "notes":
+            self.close_dock()
+            self.notes_requested.emit()
+            return
         if key == "keys":
             self._keys_panel.reload_keys()
         elif key == "gmail":

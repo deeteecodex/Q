@@ -33,7 +33,7 @@ def _early_silent_log() -> None:
 
 _early_silent_log()
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 import theme
@@ -57,6 +57,7 @@ from state import load_state, save_state
 from stt import SttWorker
 from split_pill import SplitPill, parse_timer_spec
 from text_feed import PullLipController, PullLipWindow, TextFeedDock, install_log_tee
+from notes_window import QNotesWindow
 import openai_costs
 import tools
 from tools import click_element, draft_tool, look_screen, play_game, read_file, read_window, scrape_page
@@ -138,6 +139,17 @@ def main() -> None:
     dock.play_sound = sfx.play
     dock.on_raised = island.raise_
     dock.on_quit = app.quit
+    notes_win = QNotesWindow()  # floating smoked liquid-glass desktop notes (Win+D friendly)
+
+    def _summon_notes_from_dock() -> None:
+        origin = None
+        if dock.isVisible():
+            origin = QPointF(dock.x() + dock.width() * 0.5, dock.y() + dock.height() - 4.0)
+            dock.close_dock()
+        notes_win.summon_from_dock(origin)
+
+    dock.notes_requested.connect(_summon_notes_from_dock)
+    QTimer.singleShot(250, notes_win.restore_if_was_open)
     split_pill = SplitPill(island)         # detached companion pill for live timers & quick status
     split_pill.play_sound = sfx.play
     circle_pill = SplitPill(island, extra_shift_fn=split_pill.active_right_extent)
@@ -810,6 +822,7 @@ def main() -> None:
                 "/voice [on|off]   speak dock replies aloud\n"
                 "/say <text>       speak text verbatim (Kokoro)\n"
                 "/timer 5m [label] start/pause/stop split-pill timer\n"
+                "/notes            toggle floating Q-Notes card\n"
                 "/mem [forget x]   list or forget saved facts\n"
                 "/cost             OpenAI spend + ElevenLabs credits\n"
                 "/season <name>    auto|winter|summer|monsoon|autumn\n"
@@ -869,6 +882,8 @@ def main() -> None:
             else:
                 dock.set_season_override(val, emit=True)
                 dock.add_command(cmd, f"Pull-lip season set to {val}.")
+        elif cmd == "/notes":
+            _summon_notes_from_dock()
         elif cmd == "/debug":
             dock.show_debug_tab()
         elif cmd == "/timer":
@@ -991,6 +1006,8 @@ def main() -> None:
     app.aboutToQuit.connect(split_pill.close)
     app.aboutToQuit.connect(circle_pill.close)
     app.aboutToQuit.connect(dock.close)
+    app.aboutToQuit.connect(notes_win.save_now)
+    app.aboutToQuit.connect(notes_win.close)
     app.aboutToQuit.connect(audio_watcher.stop)
     app.aboutToQuit.connect(mic.stop)
     app.aboutToQuit.connect(sfx.stop)
